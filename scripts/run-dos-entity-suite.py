@@ -50,6 +50,7 @@ def main() -> int:
         for key, value in metrics.items():
             totals[key] += value
         (ARTIFACTS / f"ENTITY-{scene.upper()}-EVIDENCE.TXT").write_text(evidence, encoding="ascii")
+        shutil.copyfile(ARTIFACTS / "COMBAT-CLIENT.PPM", ARTIFACTS / f"ENTITY-{scene.upper()}-CLIENT.PPM")
 
     print(f"METRIC entity_suite_us={totals['entities']}")
     print(f"METRIC flex_suite_us={totals['flex']}")

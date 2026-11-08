@@ -1,5 +1,45 @@
 # Autoresearch: DOS combat renderer
 
+## Active Segment 37: playable DOS rendering
+
+The user clarified that the target is the core rendering loop, not build time.
+A 10x speedup means cutting render frame time, while reaching 30 FPS on each
+retail map is the nearer playable milestone. The frozen workload is the
+existing production DOSBox three-map combat sweep: `sstown`, `hive1`, and
+`tutorial2` at 320x240, a moving camera, active monsters, particles, and
+lights. Each run collects 132, 132, and 144 measured frames respectively.
+The same program and retail assets must be used in normal play.
+
+**Primary:** `frame_suite_us`, the sum of three per-map average rendering
+frame times, lower is better. Target one tenth of the new baseline.
+**Playable milestone:** each map at or below 33,333 us/frame (30 FPS).
+**Decomposition:** sum of world, entities, lighting, particles, blending,
+sky, clear, and present across all three maps. The two preflight sweeps both
+measured about 285 ms in total; `sstown` measured 116 ms and `tutorial2`
+81 ms. World accounts for about 176 ms (62%) and entities about 75 ms (26%).
+This separates contrasting retail scenes and directs the first experiment to
+the world traversal/rasterization path, not the 0.3 ms present path.
+
+**Guards:** each map's frame time must not regress by more than 2%; retail
+captures must stay within 2% of whole-frame pixels over 2 LSB and at least
+32 dB PSNR. Synthetic EFFECTS stays below 0.06% over 2 LSB and other renderer
+captures retain the 2%/32 dB limits. Full 320x240 output, depth/coverage
+behavior, map content, camera movement, render cadence, dynamic light counts,
+model semantics, and P55C-compatible ISA are fixed. No map-name checks,
+benchmark detection, temporal shortcuts, skipped frames, or gameplay changes.
+Keep exact fallbacks for clipped, translucent, and unusual materials.
+
+`autoresearch/0010-render-build.sh` builds the real executable serially to
+avoid the previously observed DJGPP parallel-build hangs. `0020-render-suite.sh`
+runs the existing retail sweep, emits per-map phase timings, and checks each
+map's captured image against the frozen local baseline. `0030-render-checks.sh`
+refreshes and gates the synthetic renderer captures. The preflight reproduced
+the three scenes twice before baseline; scene ordering and measured frame
+counts were stable. After baseline, freeze workload, checks, and gates. Stop at
+10x, after six measured mechanisms or two hours, on three distinct
+representation-level failures, or at a tooling dead end. The old build-speed
+experiment is preserved separately on `autoresearch/dos-build-2026-11-08`.
+
 ## Completed Segment 32: interactive `sstown` frame time
 
 Interactive walking reports that `sstown` remains slow, which the frozen retail
