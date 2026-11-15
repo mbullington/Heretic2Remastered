@@ -1133,6 +1133,34 @@ static void draw_face_spans(const screen_vertex_t *verts, const int n, const sw_
 	if (sw_tile_world_pass && (maxy <= (float)sw_tile_y0 || miny >= (float)sw_tile_y1))
 		return;
 
+	// A front-to-back opaque world face cannot paint when even its conservative
+	// screen rectangle is already covered. Reject it before gradients, light
+	// setup, and scan conversion; alpha-tested and translucent faces still run.
+	if (sw_world_ftb_mask_active && alpha >= 1.0f && !alpha_test &&
+		sw_dbg_tag_face < 0 && sw_dbg_tag_y < 0)
+	{
+		const int first_x = (int)floorf(max(0.0f, min(minx - 1.0f, (float)(sw_width - 1))));
+		const int last_x = (int)ceilf(max(0.0f, min(maxx + 1.0f, (float)(sw_width - 1))));
+		const int first_y = (int)floorf(max(0.0f, min(miny - 1.0f, (float)(sw_height - 1))));
+		const int last_y = (int)ceilf(max(0.0f, min(maxy + 1.0f, (float)(sw_height - 1))));
+		const int first_word = first_x >> 5, last_word = last_x >> 5;
+		qboolean covered = true;
+		for (int y = first_y; y <= last_y && covered; ++y)
+			for (int word = first_word; word <= last_word; ++word)
+			{
+				uint32_t mask = 0xFFFFFFFFu;
+				if (word == first_word) mask <<= first_x & 31;
+				if (word == last_word) mask &= 0xFFFFFFFFu >> (31 - (last_x & 31));
+				if ((sw_covermask[y][word] & mask) != mask)
+				{
+					covered = false;
+					break;
+				}
+			}
+		if (covered)
+			return;
+	}
+
 	// Plane gradients in screen space for the five interpolated attributes.
 	// u/z, v/z and 1/z are exactly affine in (x, y) for a planar polygon.
 	const screen_vertex_t *v0 = &verts[0];
