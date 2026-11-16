@@ -337,10 +337,15 @@ static void band_pack_light(const uint32_t *dense, const int lw, const int lh, u
 // nested-floor identity), bit-identical by construction.
 static byte sw_mul5shade[1024][32];
 static byte sw_mul6shade[1024][64];
+// Bits-below masks for the fused block kernel's per-word valid masks.
+// (non-static: only the asm kernel references it, so the compiler must emit it)
+uint32_t sw_lowmask_tab[33];
 static qboolean sw_shade_ready;
 static void sw_shade_init(void)
 {
 	sw_shade_ready = true;
+	for (int k = 0; k <= 32; ++k)
+		sw_lowmask_tab[k] = (k == 32) ? 0xFFFFFFFFu : ((1u << k) - 1u);
 	for (int l = 0; l < 1024; ++l)
 		for (int c = 0; c < 64; ++c)
 		{
@@ -577,13 +582,51 @@ typedef char sw_world_paint_ctx_size_check[sizeof(sw_world_paint_ctx_t) == 108 ?
 typedef char sw_world_paint_ctx_iu_check[offsetof(sw_world_paint_ctx_t, iu) == 56 ? 1 : -1];
 typedef char sw_world_paint_ctx_key_check[offsetof(sw_world_paint_ctx_t, ikey) == 88 ? 1 : -1];
 
+/* Block-level fused m8 kernel context: one call paints an entire world
+ * block (covermask-driven run walking, gap stepping, per-run light cells).
+ * iu/it are maintained in registers inside the kernel; ils/ilt/ikey step
+ * from this context. light_prev_idx/shade_row carry across blocks of a
+ * face (reset per face by draw_face_spans; shade rows are deterministic
+ * per (image, light) so carrying is output-exact). */
+typedef struct {
+	uint16_t *fb;              /*  0: fb_row + x0 */
+	uint32_t *zb;              /*  4: zb_row + x0 */
+	const byte *src8;          /*  8 */
+	const uint32_t *light_cache; /* 12 */
+	uint32_t *cw;              /* 16: &sw_covermask[y][x0 >> 5] */
+	int width;                 /* 20 */
+	int mask_w;                /* 24 */
+	int mask_h;                /* 28 */
+	int light_stride;          /* 32 */
+	int n;                     /* 36: block pixels */
+	int x0_shift;              /* 40: x0 & 31 */
+	int iu;                    /* 44 */
+	int it;                    /* 48 */
+	int ils;                   /* 52 */
+	int ilt;                   /* 56 */
+	int iu_step;               /* 60 */
+	int it_step;               /* 64 */
+	int ils_step;              /* 68 */
+	int ilt_step;              /* 72 */
+	uint32_t ikey;             /* 76 */
+	int ikey_step;             /* 80 */
+	int light_prev_idx;        /* 84: cached light cell, -1 forces resolve */
+	const uint16_t *shade_row; /* 88: current shade row */
+	unsigned depth_writes;     /* 92: out */
+} sw_world_blk_ctx_t;
+
+typedef char sw_world_blk_ctx_size_check[sizeof(sw_world_blk_ctx_t) == 96 ? 1 : -1];
+typedef char sw_world_blk_ctx_iu_check[offsetof(sw_world_blk_ctx_t, iu) == 44 ? 1 : -1];
+typedef char sw_world_blk_ctx_key_check[offsetof(sw_world_blk_ctx_t, ikey) == 76 ? 1 : -1];
+
 static sw_world_paint_ctx_t sw_world_paint_ctx;
+static sw_world_blk_ctx_t sw_world_blk_ctx;
 extern void sw_world_paint_run_pmmx(void);
 extern void sw_world_paint_m8_run_pmmx(void);
-extern void sw_world_paint_m8_packed_pmmx(void);
+extern void sw_world_paint_m8_block_pmmx(void);
 extern void sw_world_paint_zrun_pmmx(void);
 extern uint32_t *sw_world_patch_sites[8];
-extern uint32_t *sw_world_packed_patch_sites[20];
+extern uint32_t *sw_world_blk_patch_sites[8];
 
 __asm__(
 	".intel_syntax noprefix\n"
@@ -864,184 +907,281 @@ __asm__(
 __asm__(
 	".intel_syntax noprefix\n"
 	".align 16\n"
-	".globl _sw_world_paint_m8_packed_pmmx\n"
-	"_sw_world_paint_m8_packed_pmmx:\n"
+	".globl _sw_world_paint_m8_block_pmmx\n"
+	"_sw_world_paint_m8_block_pmmx:\n"
 	"push ebp\n"
 	"push ebx\n"
 	"push esi\n"
 	"push edi\n"
-	"sub esp, 16\n"
-	"mov edi, DWORD PTR [_sw_world_paint_ctx+0]\n"
-	"mov esi, DWORD PTR [_sw_world_paint_ctx+4]\n"
-	"mov ebp, DWORD PTR [_sw_world_paint_ctx+88]\n"
-	"movq mm0, QWORD PTR [_sw_world_paint_ctx+56]\n"
-	"movq mm1, QWORD PTR [_sw_world_paint_ctx+72]\n"
-	"movq mm2, QWORD PTR [_sw_world_paint_ctx+64]\n"
-	"movq mm3, QWORD PTR [_sw_world_paint_ctx+80]\n"
-	"_sw_world_m8packed_px_prefix:\n"
-	// Resolve the current light cell once for either a four-pixel group or a scalar tail.
-	"movq QWORD PTR [esp], mm2\n"
-	"mov ecx, DWORD PTR [esp]\n"
-	"mov eax, DWORD PTR [esp+4]\n"
-	"shr ecx, 20\n"
-	"shr eax, 20\n"
-	"mov DWORD PTR [esp+8], ecx\n"
-	"mov DWORD PTR [esp+12], eax\n"
-	"imul eax, DWORD PTR [_sw_world_paint_ctx+48]\n"
-	"add eax, ecx\n"
-	"cmp eax, DWORD PTR [_sw_world_paint_ctx+96]\n"
-	"je _sw_world_m8packed_row_ready\n"
-	"mov DWORD PTR [_sw_world_paint_ctx+96], eax\n"
-	"mov edx, DWORD PTR [_sw_world_paint_ctx+12]\n"
-	"mov edx, DWORD PTR [edx+eax*4]\n"
+	"sub esp, 48\n"
+	"mov edi, DWORD PTR [_sw_world_blk_ctx+0]\n"   /* fb */
+	"mov esi, DWORD PTR [_sw_world_blk_ctx+4]\n"   /* zb */
+	"mov ebx, DWORD PTR [_sw_world_blk_ctx+88]\n"  /* shade_row */
+	"mov ebp, DWORD PTR [_sw_world_blk_ctx+76]\n"  /* ikey */
+	"mov ecx, DWORD PTR [_sw_world_blk_ctx+44]\n"  /* iu */
+	"mov eax, DWORD PTR [_sw_world_blk_ctx+48]\n"  /* it */
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+36]\n"
+	"mov DWORD PTR [esp+0], edx\n"                 /* n_cur */
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+40]\n"
+	"mov DWORD PTR [esp+4], edx\n"                 /* wp */
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+16]\n"
+	"mov DWORD PTR [esp+20], edx\n"                /* cw cursor */
+	"mov DWORD PTR [esp+36], 0\n"                  /* cur_off */
+	"sw_blk_word_loop:\n"
+	"cmp DWORD PTR [esp+0], 0\n"
+	"je sw_blk_done\n"
+	"mov edx, 32\n"
+	"sub edx, DWORD PTR [esp+4]\n"
+	"cmp edx, DWORD PTR [esp+0]\n"
+	"jle sw_blk_have_wlen\n"
+	"mov edx, DWORD PTR [esp+0]\n"
+	"sw_blk_have_wlen:\n"
+	"mov DWORD PTR [esp+32], edx\n"                /* wlen */
+	"add edx, DWORD PTR [esp+4]\n"                 /* wp+wlen */
+	"mov DWORD PTR [esp+28], edx\n"
+	"mov edx, DWORD PTR [esp+4]\n"
+	"mov edx, DWORD PTR [_sw_lowmask_tab+edx*4]\n"
+	"not edx\n"
+	"mov DWORD PTR [esp+24], edx\n"                /* ~lowmask[wp] */
+	"mov edx, DWORD PTR [esp+28]\n"
+	"mov edx, DWORD PTR [_sw_lowmask_tab+edx*4]\n"
+	"and edx, DWORD PTR [esp+24]\n"
+	"mov DWORD PTR [esp+12], edx\n"                /* valid */
+	"mov edx, DWORD PTR [esp+20]\n"
+	"mov edx, DWORD PTR [edx]\n"                   /* word */
+	"not edx\n"
+	"and edx, DWORD PTR [esp+12]\n"
+	"mov DWORD PTR [esp+8], edx\n"                 /* em */
+	"mov DWORD PTR [esp+40], ebp\n"                /* spill ikey */
+	"mov ebp, DWORD PTR [esp+12]\n"                /* valid */
+	"mov edx, DWORD PTR [esp+20]\n"
+	"or DWORD PTR [edx], ebp\n"                    /* cw |= valid */
+	"mov ebp, DWORD PTR [esp+40]\n"                /* restore ikey */
+	"cmp DWORD PTR [esp+8], 0\n"
+	"je sw_blk_trailing_gap\n"
+	"sw_blk_run_loop:\n"
+	"mov edx, DWORD PTR [esp+8]\n"
+	"bsf edx, edx\n"                               /* s */
+	"mov DWORD PTR [esp+24], edx\n"
+	"mov edx, DWORD PTR [esp+8]\n"
+	"neg edx\n"
+	"and edx, DWORD PTR [esp+8]\n"                 /* lo */
+	"add DWORD PTR [esp+8], edx\n"                 /* em += lo */
+	"jz sw_blk_run_len32\n"
+	"bsf edx, DWORD PTR [esp+8]\n"
+	"sub edx, DWORD PTR [esp+24]\n"
+	"mov DWORD PTR [esp+16], edx\n"                /* L */
+	"mov edx, DWORD PTR [esp+8]\n"
+	"dec edx\n"
+	"and DWORD PTR [esp+8], edx\n"                 /* em &= em-1: drop terminator */
+	"jmp sw_blk_run_gap\n"
+	"sw_blk_run_len32:\n"
+	"mov edx, 32\n"
+	"sub edx, DWORD PTR [esp+24]\n"
+	"mov DWORD PTR [esp+16], edx\n"
+	"sw_blk_run_gap:\n"
+	"mov edx, DWORD PTR [esp+24]\n"                /* s */
+	"sub edx, DWORD PTR [esp+4]\n"                 /* -wp */
+	"sub edx, DWORD PTR [esp+36]\n"                /* -cur_off = gap */
+	"test edx, edx\n"
+	"jz sw_blk_light_check\n"
+	"mov DWORD PTR [esp+28], edx\n"
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+60]\n"
+	"imul edx, DWORD PTR [esp+28]\n"
+	"add ecx, edx\n"
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+64]\n"
+	"imul edx, DWORD PTR [esp+28]\n"
+	"add eax, edx\n"
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+68]\n"
+	"imul edx, DWORD PTR [esp+28]\n"
+	"add DWORD PTR [_sw_world_blk_ctx+52], edx\n"
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+72]\n"
+	"imul edx, DWORD PTR [esp+28]\n"
+	"add DWORD PTR [_sw_world_blk_ctx+56], edx\n"
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+80]\n"
+	"imul edx, DWORD PTR [esp+28]\n"
+	"add ebp, edx\n"
+	"mov edx, DWORD PTR [esp+28]\n"
+	"add edx, edx\n"
+	"lea edi, DWORD PTR [edi+edx]\n"
+	"lea esi, DWORD PTR [esi+edx*2]\n"
+	"mov edx, DWORD PTR [esp+28]\n"
+	"add DWORD PTR [esp+36], edx\n"
+	"sw_blk_light_check:\n"
+	"mov edx, DWORD PTR [esp+16]\n"
+	"dec edx\n"
+	"mov DWORD PTR [esp+24], edx\n"                /* L-1 */
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+56]\n"  /* ilt */
+	"shr edx, 20\n"
+	"mov DWORD PTR [esp+28], edx\n"                /* ct0 */
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+52]\n"  /* ils */
+	"shr edx, 20\n"
+	"mov DWORD PTR [esp+44], edx\n"                /* cs0 */
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+72]\n"  /* ilt_step */
+	"imul edx, DWORD PTR [esp+24]\n"
+	"add edx, DWORD PTR [_sw_world_blk_ctx+56]\n"
+	"shr edx, 20\n"
+	"cmp edx, DWORD PTR [esp+28]\n"
+	"jne sw_blk_slow_run\n"
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+68]\n"  /* ils_step */
+	"imul edx, DWORD PTR [esp+24]\n"
+	"add edx, DWORD PTR [_sw_world_blk_ctx+52]\n"
+	"shr edx, 20\n"
+	"cmp edx, DWORD PTR [esp+44]\n"
+	"jne sw_blk_slow_run\n"
+	"mov edx, DWORD PTR [esp+28]\n"
+	"imul edx, DWORD PTR [_sw_world_blk_ctx+32]\n"
+	"add edx, DWORD PTR [esp+44]\n"                /* lidx0 */
+	"cmp edx, DWORD PTR [_sw_world_blk_ctx+84]\n"
+	"je sw_blk_paint\n"
+	"mov DWORD PTR [_sw_world_blk_ctx+84], edx\n"
+	"mov DWORD PTR [_sw_world_blk_ctx+44], ecx\n"  /* spill iu */
+	"mov DWORD PTR [_sw_world_blk_ctx+48], eax\n"  /* spill it */
+	"add edx, edx\n"
+	"add edx, edx\n"
+	"add edx, DWORD PTR [_sw_world_blk_ctx+12]\n"
+	"mov edx, DWORD PTR [edx]\n"
 	"push edx\n"
 	"call _sw_world_shade_row\n"
 	"add esp, 4\n"
-	"mov DWORD PTR [_sw_world_paint_ctx+24], eax\n"
-	"_sw_world_m8packed_row_ready:\n"
-	"cmp DWORD PTR [_sw_world_paint_ctx+52], 4\n"
-	"jl _sw_world_m8packed_scalar\n"
-	// A constant signed step is monotone in the bounded light-coordinate range.
-	// Equal S and T cells at pixels 0 and 3 therefore prove all four share a row.
-	"movq mm4, mm3\n"
-	"paddd mm4, mm3\n"
-	"paddd mm4, mm3\n"
-	"paddd mm4, mm2\n"
-	"movq QWORD PTR [esp], mm4\n"
-	"mov ecx, DWORD PTR [esp]\n"
-	"shr ecx, 20\n"
-	"cmp ecx, DWORD PTR [esp+8]\n"
-	"jne _sw_world_m8packed_scalar\n"
-	"mov eax, DWORD PTR [esp+4]\n"
-	"shr eax, 20\n"
-	"cmp eax, DWORD PTR [esp+12]\n"
-	"jne _sw_world_m8packed_scalar\n"
-	"mov ebx, DWORD PTR [_sw_world_paint_ctx+24]\n"
-	"_sw_world_m8packed_four_0:\n"
-	"movq QWORD PTR [esp], mm0\n"
-	"mov ecx, DWORD PTR [esp]\n"
-	"mov eax, DWORD PTR [esp+4]\n"
-	"sar eax, 16\n"
-	".byte 0x25\n"
-	".Lsw_m8packed_patch_mask_h: .long 0x12345678\n"
-	".byte 0x69, 0xc0\n"
-	".Lsw_m8packed_patch_width: .long 0x12345678\n"
-	"sar ecx, 16\n"
-	".byte 0x81, 0xe1\n"
-	".Lsw_m8packed_patch_mask_w: .long 0x12345678\n"
-	"add eax, ecx\n"
-	".byte 0x0f, 0xb6, 0x14, 0x05\n"
-	".Lsw_m8packed_patch_pixels: .long 0x12345678\n"
-	"movzx eax, WORD PTR [ebx+edx*2]\n"
-	"mov WORD PTR [edi], ax\n"
+	"mov ebx, eax\n"
+	"mov DWORD PTR [_sw_world_blk_ctx+88], eax\n"
+	"mov ecx, DWORD PTR [_sw_world_blk_ctx+44]\n"
+	"mov eax, DWORD PTR [_sw_world_blk_ctx+48]\n"
+	"sw_blk_paint:\n"
+	"sw_blk_px_loop:\n"
+	"mov edx, eax\n"
+	"sar edx, 16\n"
+	".byte 0x81, 0xe2\n"
+	".Lsw_blk_patch_mask_h: .long 0x12345678\n"
+	".byte 0x69, 0xd2\n"
+	".Lsw_blk_patch_width: .long 0x12345678\n"
+	"mov DWORD PTR [esp+44], edx\n"
+	"mov edx, ecx\n"
+	"sar edx, 16\n"
+	".byte 0x81, 0xe2\n"
+	".Lsw_blk_patch_mask_w: .long 0x12345678\n"
+	"add edx, DWORD PTR [esp+44]\n"
+	".byte 0x0f, 0xb6, 0x14, 0x15\n"
+	".Lsw_blk_patch_pixels: .long 0x12345678\n"
+	"movzx edx, WORD PTR [ebx+edx*2]\n"
+	"mov WORD PTR [edi], dx\n"
 	"mov DWORD PTR [esi], ebp\n"
-	"paddd mm0, mm1\n"
-	"add ebp, DWORD PTR [_sw_world_paint_ctx+92]\n"
+	"add ecx, DWORD PTR [_sw_world_blk_ctx+60]\n"
+	"add eax, DWORD PTR [_sw_world_blk_ctx+64]\n"
+	"add ebp, DWORD PTR [_sw_world_blk_ctx+80]\n"
 	"add edi, 2\n"
 	"add esi, 4\n"
-	"_sw_world_m8packed_four_1:\n"
-	"movq QWORD PTR [esp], mm0\n"
-	"mov ecx, DWORD PTR [esp]\n"
-	"mov eax, DWORD PTR [esp+4]\n"
-	"sar eax, 16\n"
-	".byte 0x25\n"
-	".Lsw_m8packed1_patch_mask_h: .long 0x12345678\n"
-	".byte 0x69, 0xc0\n"
-	".Lsw_m8packed1_patch_width: .long 0x12345678\n"
-	"sar ecx, 16\n"
-	".byte 0x81, 0xe1\n"
-	".Lsw_m8packed1_patch_mask_w: .long 0x12345678\n"
-	"add eax, ecx\n"
-	".byte 0x0f, 0xb6, 0x14, 0x05\n"
-	".Lsw_m8packed1_patch_pixels: .long 0x12345678\n"
-	"movzx eax, WORD PTR [ebx+edx*2]\n"
-	"mov WORD PTR [edi], ax\n"
+	"dec DWORD PTR [esp+16]\n"
+	"jnz sw_blk_px_loop\n"
+	"sw_blk_run_tail:\n"
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+68]\n"
+	"imul edx, DWORD PTR [esp+24]\n"
+	"add edx, DWORD PTR [_sw_world_blk_ctx+68]\n"
+	"add DWORD PTR [_sw_world_blk_ctx+52], edx\n"
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+72]\n"
+	"imul edx, DWORD PTR [esp+24]\n"
+	"add edx, DWORD PTR [_sw_world_blk_ctx+72]\n"
+	"add DWORD PTR [_sw_world_blk_ctx+56], edx\n"
+	"sw_blk_run_common:\n"
+	"mov edx, DWORD PTR [esp+24]\n"
+	"inc edx\n"
+	"add DWORD PTR [_sw_world_blk_ctx+92], edx\n"
+	"add DWORD PTR [esp+36], edx\n"
+	"cmp DWORD PTR [esp+8], 0\n"
+	"jne sw_blk_run_loop\n"
+	"sw_blk_trailing_gap:\n"
+	"mov edx, DWORD PTR [esp+32]\n"
+	"sub edx, DWORD PTR [esp+36]\n"
+	"test edx, edx\n"
+	"jz sw_blk_word_end\n"
+	"mov DWORD PTR [esp+28], edx\n"
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+60]\n"
+	"imul edx, DWORD PTR [esp+28]\n"
+	"add ecx, edx\n"
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+64]\n"
+	"imul edx, DWORD PTR [esp+28]\n"
+	"add eax, edx\n"
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+68]\n"
+	"imul edx, DWORD PTR [esp+28]\n"
+	"add DWORD PTR [_sw_world_blk_ctx+52], edx\n"
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+72]\n"
+	"imul edx, DWORD PTR [esp+28]\n"
+	"add DWORD PTR [_sw_world_blk_ctx+56], edx\n"
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+80]\n"
+	"imul edx, DWORD PTR [esp+28]\n"
+	"add ebp, edx\n"
+	"mov edx, DWORD PTR [esp+28]\n"
+	"add edx, edx\n"
+	"lea edi, DWORD PTR [edi+edx]\n"
+	"lea esi, DWORD PTR [esi+edx*2]\n"
+	"sw_blk_word_end:\n"
+	"mov edx, DWORD PTR [esp+32]\n"
+	"sub DWORD PTR [esp+0], edx\n"
+	"mov DWORD PTR [esp+4], 0\n"
+	"add DWORD PTR [esp+20], 4\n"
+	"mov DWORD PTR [esp+36], 0\n"
+	"jmp sw_blk_word_loop\n"
+	"sw_blk_slow_run:\n"
+	"sw_blk_slow_px:\n"
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+56]\n"
+	"shr edx, 20\n"
+	"imul edx, DWORD PTR [_sw_world_blk_ctx+32]\n"
+	"mov DWORD PTR [esp+28], edx\n"
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+52]\n"
+	"shr edx, 20\n"
+	"add edx, DWORD PTR [esp+28]\n"
+	"cmp edx, DWORD PTR [_sw_world_blk_ctx+84]\n"
+	"je sw_blk_slow_paint\n"
+	"mov DWORD PTR [_sw_world_blk_ctx+84], edx\n"
+	"mov DWORD PTR [_sw_world_blk_ctx+44], ecx\n"
+	"mov DWORD PTR [_sw_world_blk_ctx+48], eax\n"
+	"add edx, edx\n"
+	"add edx, edx\n"
+	"add edx, DWORD PTR [_sw_world_blk_ctx+12]\n"
+	"mov edx, DWORD PTR [edx]\n"
+	"push edx\n"
+	"call _sw_world_shade_row\n"
+	"add esp, 4\n"
+	"mov ebx, eax\n"
+	"mov DWORD PTR [_sw_world_blk_ctx+88], eax\n"
+	"mov ecx, DWORD PTR [_sw_world_blk_ctx+44]\n"
+	"mov eax, DWORD PTR [_sw_world_blk_ctx+48]\n"
+	"sw_blk_slow_paint:\n"
+	"mov edx, eax\n"
+	"sar edx, 16\n"
+	".byte 0x81, 0xe2\n"
+	".Lsw_blkS_patch_mask_h: .long 0x12345678\n"
+	".byte 0x69, 0xd2\n"
+	".Lsw_blkS_patch_width: .long 0x12345678\n"
+	"mov DWORD PTR [esp+44], edx\n"
+	"mov edx, ecx\n"
+	"sar edx, 16\n"
+	".byte 0x81, 0xe2\n"
+	".Lsw_blkS_patch_mask_w: .long 0x12345678\n"
+	"add edx, DWORD PTR [esp+44]\n"
+	".byte 0x0f, 0xb6, 0x14, 0x15\n"
+	".Lsw_blkS_patch_pixels: .long 0x12345678\n"
+	"movzx edx, WORD PTR [ebx+edx*2]\n"
+	"mov WORD PTR [edi], dx\n"
 	"mov DWORD PTR [esi], ebp\n"
-	"paddd mm0, mm1\n"
-	"add ebp, DWORD PTR [_sw_world_paint_ctx+92]\n"
+	"add ecx, DWORD PTR [_sw_world_blk_ctx+60]\n"
+	"add eax, DWORD PTR [_sw_world_blk_ctx+64]\n"
+	"add ebp, DWORD PTR [_sw_world_blk_ctx+80]\n"
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+68]\n"
+	"add DWORD PTR [_sw_world_blk_ctx+52], edx\n"
+	"mov edx, DWORD PTR [_sw_world_blk_ctx+72]\n"
+	"add DWORD PTR [_sw_world_blk_ctx+56], edx\n"
 	"add edi, 2\n"
 	"add esi, 4\n"
-	"_sw_world_m8packed_four_2:\n"
-	"movq QWORD PTR [esp], mm0\n"
-	"mov ecx, DWORD PTR [esp]\n"
-	"mov eax, DWORD PTR [esp+4]\n"
-	"sar eax, 16\n"
-	".byte 0x25\n"
-	".Lsw_m8packed2_patch_mask_h: .long 0x12345678\n"
-	".byte 0x69, 0xc0\n"
-	".Lsw_m8packed2_patch_width: .long 0x12345678\n"
-	"sar ecx, 16\n"
-	".byte 0x81, 0xe1\n"
-	".Lsw_m8packed2_patch_mask_w: .long 0x12345678\n"
-	"add eax, ecx\n"
-	".byte 0x0f, 0xb6, 0x14, 0x05\n"
-	".Lsw_m8packed2_patch_pixels: .long 0x12345678\n"
-	"movzx eax, WORD PTR [ebx+edx*2]\n"
-	"mov WORD PTR [edi], ax\n"
-	"mov DWORD PTR [esi], ebp\n"
-	"paddd mm0, mm1\n"
-	"add ebp, DWORD PTR [_sw_world_paint_ctx+92]\n"
-	"add edi, 2\n"
-	"add esi, 4\n"
-	"_sw_world_m8packed_four_3:\n"
-	"movq QWORD PTR [esp], mm0\n"
-	"mov ecx, DWORD PTR [esp]\n"
-	"mov eax, DWORD PTR [esp+4]\n"
-	"sar eax, 16\n"
-	".byte 0x25\n"
-	".Lsw_m8packed3_patch_mask_h: .long 0x12345678\n"
-	".byte 0x69, 0xc0\n"
-	".Lsw_m8packed3_patch_width: .long 0x12345678\n"
-	"sar ecx, 16\n"
-	".byte 0x81, 0xe1\n"
-	".Lsw_m8packed3_patch_mask_w: .long 0x12345678\n"
-	"add eax, ecx\n"
-	".byte 0x0f, 0xb6, 0x14, 0x05\n"
-	".Lsw_m8packed3_patch_pixels: .long 0x12345678\n"
-	"movzx eax, WORD PTR [ebx+edx*2]\n"
-	"mov WORD PTR [edi], ax\n"
-	"mov DWORD PTR [esi], ebp\n"
-	"paddd mm0, mm1\n"
-	"add ebp, DWORD PTR [_sw_world_paint_ctx+92]\n"
-	"add edi, 2\n"
-	"add esi, 4\n"
-	"paddd mm4, mm3\n"
-	"movq mm2, mm4\n"
-	"sub DWORD PTR [_sw_world_paint_ctx+52], 4\n"
-	"jnz _sw_world_m8packed_px_prefix\n"
-	"jmp _sw_world_m8packed_end\n"
-	"_sw_world_m8packed_scalar:\n"
-	"mov ebx, DWORD PTR [_sw_world_paint_ctx+24]\n"
-	"movq QWORD PTR [esp], mm0\n"
-	"mov ecx, DWORD PTR [esp]\n"
-	"mov eax, DWORD PTR [esp+4]\n"
-	"sar eax, 16\n"
-	".byte 0x25\n"
-	".Lsw_m8packed4_patch_mask_h: .long 0x12345678\n"
-	".byte 0x69, 0xc0\n"
-	".Lsw_m8packed4_patch_width: .long 0x12345678\n"
-	"sar ecx, 16\n"
-	".byte 0x81, 0xe1\n"
-	".Lsw_m8packed4_patch_mask_w: .long 0x12345678\n"
-	"add eax, ecx\n"
-	".byte 0x0f, 0xb6, 0x14, 0x05\n"
-	".Lsw_m8packed4_patch_pixels: .long 0x12345678\n"
-	"movzx eax, WORD PTR [ebx+edx*2]\n"
-	"mov WORD PTR [edi], ax\n"
-	"mov DWORD PTR [esi], ebp\n"
-	"paddd mm0, mm1\n"
-	"paddd mm2, mm3\n"
-	"add ebp, DWORD PTR [_sw_world_paint_ctx+92]\n"
-	"add edi, 2\n"
-	"add esi, 4\n"
-	"dec DWORD PTR [_sw_world_paint_ctx+52]\n"
-	"jnz _sw_world_m8packed_px_prefix\n"
-	"_sw_world_m8packed_end:\n"
-	"movq QWORD PTR [_sw_world_paint_ctx+56], mm0\n"
-	"movq QWORD PTR [_sw_world_paint_ctx+64], mm2\n"
-	"mov DWORD PTR [_sw_world_paint_ctx+88], ebp\n"
-	"emms\n"
-	"add esp, 16\n"
+	"dec DWORD PTR [esp+16]\n"
+	"jnz sw_blk_slow_px\n"
+	"jmp sw_blk_run_common\n"
+	"sw_blk_done:\n"
+	"mov DWORD PTR [_sw_world_blk_ctx+44], ecx\n"
+	"mov DWORD PTR [_sw_world_blk_ctx+48], eax\n"
+	"mov DWORD PTR [_sw_world_blk_ctx+76], ebp\n"
+	"add esp, 48\n"
 	"pop edi\n"
 	"pop esi\n"
 	"pop ebx\n"
@@ -1049,18 +1189,10 @@ __asm__(
 	"ret\n"
 	".data\n"
 	".align 4\n"
-	".globl _sw_world_packed_patch_sites\n"
-	"_sw_world_packed_patch_sites:\n"
-	".long .Lsw_m8packed_patch_mask_h, .Lsw_m8packed_patch_width\n"
-	".long .Lsw_m8packed_patch_mask_w, .Lsw_m8packed_patch_pixels\n"
-	".long .Lsw_m8packed1_patch_mask_h, .Lsw_m8packed1_patch_width\n"
-	".long .Lsw_m8packed1_patch_mask_w, .Lsw_m8packed1_patch_pixels\n"
-	".long .Lsw_m8packed2_patch_mask_h, .Lsw_m8packed2_patch_width\n"
-	".long .Lsw_m8packed2_patch_mask_w, .Lsw_m8packed2_patch_pixels\n"
-	".long .Lsw_m8packed3_patch_mask_h, .Lsw_m8packed3_patch_width\n"
-	".long .Lsw_m8packed3_patch_mask_w, .Lsw_m8packed3_patch_pixels\n"
-	".long .Lsw_m8packed4_patch_mask_h, .Lsw_m8packed4_patch_width\n"
-	".long .Lsw_m8packed4_patch_mask_w, .Lsw_m8packed4_patch_pixels\n"
+	".globl _sw_world_blk_patch_sites\n"
+	"_sw_world_blk_patch_sites:\n"
+	".long .Lsw_blk_patch_mask_h, .Lsw_blk_patch_width, .Lsw_blk_patch_mask_w, .Lsw_blk_patch_pixels\n"
+	".long .Lsw_blkS_patch_mask_h, .Lsw_blkS_patch_width, .Lsw_blkS_patch_mask_w, .Lsw_blkS_patch_pixels\n"
 	".text\n"
 	".att_syntax prefix\n");
 
@@ -1081,12 +1213,12 @@ static void sw_world_patch_material(const uint16_t *pixels, const byte *src8,
 	*(volatile uint32_t *)sw_world_patch_sites[5] = (uint32_t)width;
 	*(volatile uint32_t *)sw_world_patch_sites[6] = (uint32_t)mask_w;
 	*(volatile uint32_t *)sw_world_patch_sites[7] = (uint32_t)(uintptr_t)src8;
-	for (int lane = 0; lane < 5; ++lane)
+	for (int lane = 0; lane < 2; ++lane)
 	{
-		*(volatile uint32_t *)sw_world_packed_patch_sites[lane * 4 + 0] = (uint32_t)mask_h;
-		*(volatile uint32_t *)sw_world_packed_patch_sites[lane * 4 + 1] = (uint32_t)width;
-		*(volatile uint32_t *)sw_world_packed_patch_sites[lane * 4 + 2] = (uint32_t)mask_w;
-		*(volatile uint32_t *)sw_world_packed_patch_sites[lane * 4 + 3] = (uint32_t)(uintptr_t)src8;
+		*(volatile uint32_t *)sw_world_blk_patch_sites[lane * 4 + 0] = (uint32_t)mask_h;
+		*(volatile uint32_t *)sw_world_blk_patch_sites[lane * 4 + 1] = (uint32_t)width;
+		*(volatile uint32_t *)sw_world_blk_patch_sites[lane * 4 + 2] = (uint32_t)mask_w;
+		*(volatile uint32_t *)sw_world_blk_patch_sites[lane * 4 + 3] = (uint32_t)(uintptr_t)src8;
 	}
 	patched_pixels = pixels;
 	patched_src8 = src8;
@@ -1315,6 +1447,11 @@ static void draw_face_spans(const screen_vertex_t *verts, const int n, const sw_
 	const int mask_h = image->height - 1;
 	if (sw_world_ftb_mask_active && twist_pow2 && theight_pow2)
 		sw_world_patch_material(image->pixels, image->src8, image->width, mask_w, mask_h);
+	// The fused block kernel carries its light-cell cache and shade row across
+	// blocks; shade rows are keyed per (image, light), so reset the carry per
+	// face (light_cache content is constant within a face).
+	sw_world_blk_ctx.light_prev_idx = -1;
+	sw_world_blk_ctx.shade_row = NULL;
 
 	// Scan conversion of the convex polygon (verts are ordered around the perimeter).
 	int top = 0;
@@ -1470,11 +1607,40 @@ static void draw_face_spans(const screen_vertex_t *verts, const int n, const sw_
 			if (sw_world_ftb_mask_active && alpha >= 1.0f && twist_pow2 && theight_pow2)
 			{
 				uint32_t *const cw = sw_covermask[y];
+				if (image->src8 != NULL && !stripe_checker && !alpha_test &&
+					sw_dbg_tag_face < 0 && sw_dbg_tag_y < 0 && sw_dbg_tag_x < 0)
+				{
+					// Fused block kernel: one asm call walks the covermask for the
+					// whole block (runs, gaps, mixed words), batch-steps the gradients,
+					// and paints through the per-(image,light) shade rows. Bit-exact
+					// with the old per-run dispatch (validated differentially offline);
+					// the covermask mark collapses to cw |= valid because every
+					// in-block empty bit paints (no z-test on this path).
+					if (!sw_shade_ready)
+						sw_shade_init();
+					sw_world_shade_image = image;
+					sw_world_blk_ctx = (sw_world_blk_ctx_t){
+						fb_row + x, zb_row + x, image->src8, light_cache,
+						cw + (x >> 5), image->width, mask_w, mask_h, light_stride,
+						block, x & 31,
+						iu, it, ils, ilt, iu_step, it_step, ils_step, ilt_step,
+						ikey, ikey_step, sw_world_blk_ctx.light_prev_idx,
+						sw_world_blk_ctx.shade_row, 0
+					};
+					sw_world_paint_m8_block_pmmx();
+					const unsigned blk_writes = sw_world_blk_ctx.depth_writes;
+					const unsigned blk_zrejects = (unsigned)block - blk_writes;
+					sw_stats.depth_writes += blk_writes;
+					sw_stats.bench_world_zaccepted += blk_writes;
+					sw_stats.bench_world_zreject += blk_zrejects;
+					sw_stats.bench_pixels_world += (unsigned)block;
+					x += block;
+				}
+				else
+				{
 				unsigned depth_writes = 0;
 				unsigned zrejects = 0;
 				int light_prev_idx = -1;
-				int m8_light_prev_idx = -1;
-				const uint16_t *shade_row = NULL;
 				unsigned light_prev = 0;
 				unsigned light_r = 256u, light_g = 256u, light_b = 256u;
 				if (!sw_shade_ready)
@@ -1499,7 +1665,7 @@ static void draw_face_spans(const screen_vertex_t *verts, const int n, const sw_
 					}
 					const uint32_t per_px_mask = (covered == 0) ? 0u : covered;
 					uint32_t outmask = 0;
-					if (covered == 0 && !stripe_checker && !alpha_test &&
+					if (covered == 0 && !stripe_checker && !alpha_test && image->src8 == NULL &&
 						(sw_dbg_tag_y != y || sw_dbg_tag_x < x || sw_dbg_tag_x >= x + run))
 					{
 						if (sw_dbg_tag_y != y)
@@ -1513,21 +1679,6 @@ static void draw_face_spans(const screen_vertex_t *verts, const int n, const sw_
 									break;
 								run += next_run;
 							}
-						if (image->src8 != NULL)
-						{
-							sw_world_shade_image = image;
-							sw_world_paint_ctx = (sw_world_paint_ctx_t){
-								fb_row + x, zb_row + x, (const uint16_t *)image->src8, light_cache,
-								&sw_mul5shade[0][0], &sw_mul6shade[0][0], (const byte *)shade_row, mul6g, mul5b,
-								image->width, mask_w, mask_h, light_stride, run,
-								iu, it, ils, ilt, iu_step, it_step, ils_step, ilt_step,
-								ikey, ikey_step, m8_light_prev_idx, 0
-							};
-							sw_world_paint_m8_packed_pmmx();
-							m8_light_prev_idx = sw_world_paint_ctx.light_prev_idx;
-							shade_row = (const uint16_t *)sw_world_paint_ctx.mul5r;
-						}
-						else
 						{
 							sw_world_paint_ctx = (sw_world_paint_ctx_t){
 								fb_row + x, zb_row + x, image->pixels, light_cache,
@@ -1610,10 +1761,11 @@ static void draw_face_spans(const screen_vertex_t *verts, const int n, const sw_
 					}
 					*word |= outmask;
 				}
-				sw_stats.depth_writes += depth_writes;
-				sw_stats.bench_world_zaccepted += depth_writes;
-				sw_stats.bench_world_zreject += zrejects;
-				sw_stats.bench_pixels_world += (unsigned)block;
+					sw_stats.depth_writes += depth_writes;
+					sw_stats.bench_world_zaccepted += depth_writes;
+					sw_stats.bench_world_zreject += zrejects;
+					sw_stats.bench_pixels_world += (unsigned)block;
+				}
 			}
 			else
 			{

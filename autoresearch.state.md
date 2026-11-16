@@ -4,26 +4,183 @@
 - Session: Playable DOS rendering across three retail maps
 - Segment: 36
 - Metric: frame_suite_us (µs, lower is better)
-- Best: 285232µs at `864488b`
+- Best: 280112µs at `1180ee0`
 
 ## Recent outcomes
 
 - #1 keep, 285232µs, `864488b`: Validated baseline for production DOS render frame time across three moving-camera retail maps
   - ASI: {"niche":"production DOS software renderer, three retail maps, fixed 320x240 moving-camera combat sweeps","mechanism":"baseline with per-map phase decomposition and freshly captured retail/synthetic image gates","hypothesis":"The total renderer frame time over sstown, hive1, tutorial2 is a sensitive measure for interactive play and identifies the highest-impact phase.","evidence":"Two preflight suites and formal baseline reproduce 285232us total: sstown 115877, hive1 88810, tutorial2 80545us/frame. World times 71392+53339+51115=175846us (61.6%), entities 75484us (26.5%); all seven screenshot gates exact at baseline and production DOSBox runs pass.","learning":"World drawing offers the largest possible primary gain, but 10x requires reducing multiple phases: even deleting all world work leaves 109386us, versus a target 28523us. Playable 30FPS requires each map <=33333us, so no world-only microoptimization suffices.","next_action_hint":"Census world pixels/overdraw and screen-depth beha…
+- #2 keep, 280112µs, `1180ee0`: Early covermask rejection of fully-occluded opaque world faces before gradient/light setup and scan conversion
+  - ASI: {"evidence":"Pipeline passed; all retail and synthetic captures pixel-exact (0/76800 >2LSB). sstown_frame_us 115877->113345, hive1 88810->87470, tutorial2 80545->79297; no map regressed. World pool alone fell 2537/1347/1250us while entities/blend/particles stayed flat, matching the mechanism.","expected_primary_lift":"Small: only the 8-25% depth-failing pixel minority contains fully-covered faces, so estimated 2-5% suite reduction","hypothesis":"A noticeable share of front-to-back world faces have conservative rects fully covered by nearer opaque geometry; rejecting them before setup removes scan conversion and gradient work with zero output change","learning":"Face-level coverage rejection is real but ceilings low: 1.8% of the suite. Fully-occluded faces are rare because this renderer's submitted pixels mostly pass depth (8-25% fail). The remaining world cost is per-pixel shading of visible samples, not occluded setup. This was the interrupted in-flight candidate from the previous se…
+- #3 checks_failed, 269989µs, `3e6b484`: Fused per-block world span kernel sw_world_paint_m8_block_pmmx: one asm call per 128px block, bsf run extraction from covermask, batch imul stepping, per-run endpoint light checks, 15-inst/px core. Fast (-10ms) but sstown gate failed 51% px >2LSB.
+  - ASI: {"dominant_component":"m8 block kernel (70-88% of walked px) architecturally replaced; sstown world 68.9ms->63.1ms (-8.5%)","evidence":"sstown gate: 39,240/76,800 px >2LSB (51%), PSNR 32.90dB; deltas small (3-31), mid-screen-weighted; visual diff shows long flat stretches (~14px) where test repeats one value while baseline shows varying texels; 49% of pixels within 2LSB so error localized, not global garbage","failed_mechanism":"fused per-128px-block world span kernel","hypothesis_was":"batching 128px of span work into one asm call with bit-run extraction from covermask, batch imul gap stepping, and per-run light endpoint checks beats per-run fixed cost (~87cyc/run) without changing output","learning":"Offline replica bit-exact across 20k randomized cases at small light steps (+-1<<14), so the bug is data-dependent. Prime suspect: per-run light endpoint check monotone-constant assumption - real light_alias faces have ils3_step == iu_step at texture scale, so within a 32px run the ligh…
 
 ## Candidate frontier
 
-Current best holds the frontier.
+Best measured value per metric held outside the current best (direction assumed as primary). Branch from or merge these commits when complementary.
+
+- entity_suite_us: 75484 at `864488b` (#1, keep)
+- flex_suite_us: 60363 at `864488b` (#1, keep)
+- sstown_lights_us: 6553 at `864488b` (#1, keep)
 
 ## Latest scout report
 
-No scout report yet.
+Scout run: 25 Exa queries, 161.4 seconds.
+
+# Scout report: 20 research bets for `frame_suite_us` 10x (DOS combat renderer)
+
+Context absorbed: Heretic II (Raven, 1998) 16-bit software renderer on Quake II lineage, P55C ISA, measured inside DOSBox. Suite 280 ms → target 28 ms. World ~176 ms (62%), entities ~75 ms (26%), lights 6.5 ms, present 0.3 ms. Own learning: deleting all world work still leaves 109 ms — **10x requires compounding mechanisms across pools**, mostly by cutting per-visible-pixel instruction count, since covermask showed occlusion ceilings are low (submitted pixels mostly pass depth).
+
+---
+
+## A. Direct / conventional mechanisms (5)
+
+### 1. Quake-style prelit surface cache with dirty-region dynamics
+- **Niche/mechanism:** World per-pixel shading. At first-touch of a (face, mipmap level, lightstyle state) key, build the fully-lit texture block once; afterwards the world inner loop is a pure perspective-correct texture copy with zero lighting math. Dynamic lights mark affected faces dirty and rebuild incrementally (optionally as an additive MMX stamp pass, reusing Segment-32's packed-channel saturation work).
+- **Strange connection:** This is the exact mechanism Abrash/Carmack built for this exact bottleneck at this exact resolution; Quake fit it in 600 KB at 320×200.
+- **10x path:** If lighting/gradient math is a large fraction of world's 176 ms, removing it is 2–4× on the biggest pool; compounds with MMX (bet 2) and constant-z (bet 4).
+- **Evidence:** Sourced — Abrash, *Quake's Lighting Model/Surface Caching* (phatcode.net/res/224/files/html/ch68/68-03.html, bluesnews.com/abrash/chap68.shtml); Quake 2 surface cache subsystem (fabiensanglard.net/quake2/quake2_software_renderer.php). Inferred: applicability to this RGB565 pipeline.
+- **Vocabulary:** surface cache, lightmap, mipmap level selection, dirty rectangle, texel:pixel ratio.
+- **Cheapest falsifier:** Instrument the world loop: count instructions of lighting/gradient math vs texel fetch/store per pixel, and count distinct (face, light-state) keys per map with cache size estimate. If lighting math <15% of world instructions or key churn >50%/frame, reject.
+
+### 2. MMX packed-pixel world/entity kernels (4 pixels per instruction group)
+- **Niche/mechanism:** Replace scalar RGB565 inner loops with MMX `punpck/psllw/pmullw/pack` sequences processing 2–4 pixels or 3 channels per instruction; P55C permits MMX and the project already used packed-channel ideas for lights.
+- **Strange connection:** Raven's own postmortem says "MMX implementation helped a lot" when they moved the id software renderer to 16-bit; Intel's MMX texture-mapping app note measured ~5× over optimized scalar C.
+- **10x path:** Up to ~4× fewer inner-loop instructions on world *and* flex fill; multiplies with everything else.
+- **Evidence:** Sourced — Heretic II postmortem (gamedeveloper.com/programming/postmortem-raven-software-s-i-heretic-ii-i-), Intel app note (intel-vintage-developer.eu5.org/DRG/MMX/APPNOTES/BITEXMMX.HTM). Inferred for DOSBox cost model (see bet 3 caveat).
+- **Vocabulary:** packed word, unpack/pack, partial-register stall, U/V pipe pairing, `movq`.
+- **Cheapest falsifier:** Hand-write one MMX world-span kernel for the dominant material case and A/B it in the frozen suite; also confirm the harness's DOSBox core executes MMX at ~1 cycle/instruction (single micro-benchmark loop).
+
+### 3. Re-optimize for the *emulator's* ruler: emulated instruction count, not Pentium cycles
+- **Niche/mechanism:** DOSBox executes ~one instruction per emulated cycle regardless of latency — XOR, MUL, DIV, and likely FPU/MMX all cost the same. Every classic Pentium-era trick that *adds* instructions to save *cycles* (pairing padding, unrolling with setup, table lookups replacing one DIV) is pessimized here; every sequence collapsible into fewer instructions wins, even using "slow" ops.
+- **Strange connection:** The optimization target is a 2002 emulator's cost model, not 1997 silicon. This inverts the inherited id/Raven optimization folklore baked into the codebase.
+- **10x path:** Not 10x alone, but it re-ranks every other bet; possibly free 10–30% from deleting cycle-era scaffolding.
+- **Evidence:** Sourced — dosbox-staging issue #2751 ("every single CPU instruction takes one abstract DOSBox cycle"; github.com/dosbox-staging/dosbox-staging/issues/2751), DOSBox-X CPU wiki (dosbox-x.com/wiki/Guide:CPU-settings-in-DOSBox‐X), VOGONS thread. Inferred: that the suite timing runs under this model (verify core mode: interpreter vs dynamic recompiler change per-instruction costs).
+- **Vocabulary:** abstract DOSBox cycle, dynamic core, cycle-accuracy, instruction mix.
+- **Cheapest falsifier:** Micro-benchmark in the harness: time loops of XOR vs DIV vs FADD vs MMX ops at fixed cycles; if costs differ materially (dynamic core block effects), recalibrate all bets.
+
+### 4. Constant-z orientation specialization + scanline subdivision (audit the interpolants)
+- **Niche/mechanism:** For vertical wall faces, z is constant along screen *columns*; for flats, along *rows* — so texture stepping is a single add with no perspective correction (Doom's R_DrawColumn trick generalized to a Quake-lineage engine). For everything else, perspective-correct control points every 8/16 pixels with affine interior (scanline subdivision). Exact fallbacks for sloped/odd faces.
+- **Strange connection:** Doom got full perspective correctness with *one divide per column/row, never per pixel* purely by exploiting which interpolants are screen-linear (u/z, v/z, 1/z).
+- **10x path:** If the current world loop does per-pixel correction (table walks or divides), this is 1.5–3× on world; cheap to detect.
+- **Evidence:** Sourced — id DOOM r_draw.c comments (github.com/id-Software/DOOM), 1/z linearity exposition (code198x.com/vault/techniques/texture-mapping/, gamedev-canon.alekseiprikhodko.com/m03-doom-bsp.html), PCGPE scanline subdivision (oocities.org/pcgpe/tmap.html). Speculative: that the renderer currently pays per-pixel correction.
+- **Vocabulary:** constant-z column, u/z v/z 1/z interpolation, scanline subdivision, correction interval.
+- **Cheapest falsifier:** Disassemble/instrument the world span kernel: count per-pixel perspective-related instructions; instrument fraction of world faces that are vertical planes / horizontal flats per map.
+
+### 5. Active-edge-table (AET) shared-edge scan conversion for flex entities
+- **Niche/mechanism:** Entity flex is setup-dominated (18.99 ms for ~5.765 attempted pixels/frame — from the brief). Replace per-triangle setup with a per-entity pass: project vertices once, walk all edges once via an X-sorted active edge table with Bresenham-style incremental x-stepping, emit spans with parity fill; shared edges are computed once instead of twice (once per adjacent triangle).
+- **Strange connection:** 1970s polygon-fill machinery (AET, edge flags) predates triangles-as-units; it amortizes exactly the thing that dominates here — edge/setup, not fill.
+- **Evidence:** Sourced — Abrash ch40 AET/odd-even fill (phatcode.net/res/224/files/html/ch40/40-01.html), Berkeley CS184 scan conversion (people.eecs.berkeley.edu/~sequin/CS184/TEXT/ScanConversion.html), edge-flag fill (mlab.taik.fi/~kkallio/antialiasing/EdgeFlagAA.pdf). Inferred: reuse ratios from Segment 29 (34.8% command occurrence reuse) predict edge-sharing gains.
+- **Vocabulary:** active edge table, edge flag, parity fill, span emission, coherence.
+- **Cheapest falsifier:** Offline: from the Segment-29 census data, count distinct edges vs triangle-edge instances per entity frame; if shared-edge setup savings <20% of flex setup instructions, reject.
+
+## B. Historical / cross-discipline analogues (5)
+
+### 6. Watkins/s-buffer sorted-span world rendering (shade each pixel exactly once)
+- **Niche/mechanism:** Two-phase: convert world faces to spans, sort/clip spans per scanline so only visible portions survive (zero overdraw, each edge sorted against few spans), then fill. Output remains exact; depth-tie behavior preserve…
 
 ## Remaining ideas
 
 # Playable DOS renderer: untried mechanisms
 
-1. **Prelit texture materialization with exact invalidation.** World shading dominates per-pixel work. Test one stable lightstyle/material family with a load- or light-change-time RGB565 texture cache, retaining dynamic light and animated-material paths, exact light interpolation, and explicit memory limits. Reject if key cardinality or quality gates erase the benefit.
-2. **Entity representation with measured coverage.** The three-map entity pool totals roughly 75ms. Prior strip-corner caching lost; profile primitive classes before testing an alternative scan-conversion representation that removes setup rather than adding another lookup.
-3. **Resolve visible world samples before shading.** The Quake-style sorted-span suggestion has limited headroom here: only 8–25% of submitted world pixels fail depth by map and the renderer already skips covered runs. Prototype a visibility-first representation only if it removes significant face/scanline setup too; shade each final sample once and preserve depth ties and output.
-4. **World-plus-entity opaque tile binning.** A shared, conservative tile visibility pass could cut setup and shading in both pools, unlike world-only tuning. First check projected tile-list size and exact ordering with one tile; preserve the translucent passes.
+Re-ranked after cost-model calibration and world decomposition (segment 36,
+post-experiment-2). **Calibration facts (BCOST-d5.TXT, 100.57 cyc/uclock-tick):**
+DOSBox dynrec charges ~1.0 emulated cycle per *executed instruction* — ALU,
+memory r/w, imul, idiv, fadd/fmul/fdiv, fild/fistp, MMX movq/paddd, emms,
+call+ret all equal; **no cache modeling** (stride-4 == stride-512; small-table
+== 4MB-table gathers); SMC immediate patching ~12 cycles per retranslated
+block (patched kernels are fine); uclock() ~400 cycles/call. The ruler is pure
+instruction count; P55C pairing/u-v-pipe folklore is irrelevant; anything
+that adds instructions to save cycles pessimal. **World decomposition (sstown
+68.9ms, diagnostics passed gates then reverted):** spans path (draw_face_spans)
+= 86% of world time, face setup outside spans ~2ms. Per-frame pixel mix:
+walked 96.2k px, m8 packed kernel 67.6k (70%), C mixed-coverage loop 16.3k
+iters (17%, only ~8.8k painted), zrun 148, cheap-skipped 19.5k; 8,562
+shade-row calls, 3,601 blocks, 3,063 spans/rows, 484 faces. Rough split of
+world time: m8 kernel path ~38%, C mixed loop ~12%, block preamble ~10-12%,
+row/edge math ~5%, run dispatch/merge ~6%, faces ~3-6%, ~15-20% residue.
+hive1: m8 = 80% of walked; tutorial2: m8 = 88%. Replica-measured kernels:
+m8_packed ~24.7 cyc/px marginal (~17 static inst/px + group/check/amortized
+setup), 16-bit run ~54 cyc/px, zrun ~61. ~108 cycles per accepted world pixel
+total — kernel diet and machinery diet both have room. **Latent finding:** any
+binary layout shift deterministically changes ~182–460 px on sstown/tutorial2
+(within gates; suspect sw_clut_select collisions — low-entropy light key XOR
+skin heap pointer). A CLUT-key fix is a correctness experiment, orthogonal to
+speed; it will legitimately change output pixels, so gate against captures
+and treat diffs carefully.
+
+1. **m8 packed-kernel instruction diet (highest certainty, biggest pool).**
+   The m8 path is ~38% of world and walks 67–79k px/frame/map. Static core is
+   ~17 inst/px; measured all-in 24.7. Design targets ~13–14 inst/px: hoist one
+   iu/it GPR extraction per 4-px group (then plain adds within the group
+   instead of MMX round trips every px), unrolled fb/zb pointer increments,
+   optionally paired word stores; shave the per-group light-cell check; keep
+   the ctx ABI and patch sites (segment-17 discipline), exact output. Expect
+   ~25–35% off the m8 pool ≈ 6–9ms per map. De-risk offline first: extend the
+   benchcost replica to run old+new kernels over identical inputs, diff fb/zb
+   bit-exact, and measure cyc/px before touching the renderer.
+2. **C mixed-coverage loop -> masked packed kernel (~12% pool on sstown,
+   ~6.5–7% on hive1/tutorial2).** 16.3k iterations/frame on sstown walk the
+   same per-pixel address math in scalar C (only ~8.8k paint). A packed
+   kernel with a pixel mask (covermask bits already computed) or simple
+   covered-run split reuses the m8 machinery. Note the failed subtraction
+   probe (skipping C-loop shading via env rose frame time 21ms — z/coverage
+   side effects broke the measurement); the real pool is loop machinery, not
+   shading. Exact output.
+3. **Block-preamble + span-machinery diet (setup pools, instr-count not
+   cycles).** FPU ops are 1 cycle, but C's x87 codegen pays fld/fstp stack
+   ping-pong per expression (~2-3x the op count). Per-block preamble
+   (~150-250 inst x 3,601 blocks), row scan conversion (3,063 rows), face
+   gradient setup (484), run-merge scan. Tight asm or int-math rewrites keep
+   identical IEEE results where output-visible (or bit-exact integer forms);
+   target the ~10-12% block pool + ~5% rows + ~6% dispatch. Same medicine
+   later for flex triangle setup (~3,900 cyc/tri, 26% suite pool in
+   entities) and light/blend/particle loops.
+4. **Entity representation with measured coverage (scout bet 13 family).**
+   Unchanged: offline falsifier first (render one monster from captured
+   cameras through a candidate approximation, run FLEX gates before engine
+   work). sstown flex ~3,900 cyc/tri setup-dominated; idea 3's setup diet may
+   be the cheaper first strike at the same pool.
+5. **World-plus-entity opaque tile binning (scout bet 11).** Held; unchanged.
+6. **Held, low priority:** per-texel prelit surface cache (bet 1) — shade rows
+   already removed most per-pixel shading; forward texturing (bet 7);
+   error-budget shading (bet 9) — banding inspection risk; CLUT collision fix
+   — correctness, not speed; cheap to try as its own exact-gated experiment.
+4. **Entity representation with measured coverage (scout bet 13 family).**
+   The entity pool is ~75ms suite-wide and setup-dominated; segment 29/31
+   proved caching *around* the triangle rasterizer loses, so the remaining
+   lever is fewer raster primitives (surfel/impostor shells are in the
+   contract scope) or cheaper per-triangle setup. Offline falsifier first:
+   render one monster from captured cameras through a candidate
+   approximation and run the FLEX gates before any engine work.
+5. **World-plus-entity opaque tile binning (scout bet 11).** Shared
+   conservative tile visibility could cut setup in both pools, but covermask
+   data caps pure culling; the win must come from shared tile kernels.
+   Expensive to build; hold until ideas 1-3 land or stall.
+6. **Held, low priority:** per-texel prelit surface cache (scout bet 1) —
+   shade rows already removed most per-pixel shading; a true surface cache
+   changes output within gates but leaves address/store/step work intact;
+   forward texturing (bet 7); error-budget shading (bet 9) — banding
+   inspection risk.
+
+Rejected with reasons (do not re-propose without new evidence): constant-z
+specialization (bet 4) — per-block subdivision with exact endpoints already
+amortizes perspective to ~0/px; AET shared-edge fill (bet 5) — third loss in
+the setup-amortization family per segments 29/31; sorted spans (bet 6) —
+covermask measured low overdraw; PVS (bet 10) — already implemented; swizzled
+textures (bet 12) — calibration proves no cache modeling, rejected; 8-bit
+colormap pipeline (bet 14) — already the design (src8 palettes, shade rows,
+flex CLUT); deferred lighting (bet 15) — sstown lights already cut 12.2->6.5ms
+and world shading is LUT-based; temporal reprojection (bet 16) — contract
+excludes temporal shortcuts, Watkins measured ~0.1% gain; VQ codebooks (bet 19)
+— negative prior; column DDA world rewrite (bet 20) — last-resort only;
+Bresenham error-term stepping (bet 8) — worthwhile only where it removes
+instructions, fold into idea 1/3 diet audits rather than its own experiment;
+foveated/error-budget shading (bet 9) — held, banding-inspection risk;
+x87-as-second-ALU (bet 17) — calibration voids the overlap argument, FPU ops
+are just cheap instructions, fold into idea 3.
+
+Tooling notes for offline falsifiers: guest exe names must be 8.3
+(BENCHCOST.EXE not BCOST.EXE); DJGPP fopen silently truncates long names in
+this config (write results as short names); host env vars do NOT reach the
+guest — use H2DOS_BENCH_EXTRA_SET pipeline env or argv; 36MB BSS loads fine.
