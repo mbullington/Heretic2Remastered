@@ -28,7 +28,10 @@ static float frustum_nx0, frustum_nx1, frustum_ny0, frustum_ny1;
 #define SW_STYLE_COUNT 256
 static int sw_style_fixed[SW_STYLE_COUNT][3];
 static unsigned sw_style_stamp[SW_STYLE_COUNT];
+static unsigned sw_style_ver[SW_STYLE_COUNT];
+static unsigned sw_style_ver_seq = 1;
 static unsigned sw_style_frame;
+static qboolean sw_spans_enabled_frame = true;
 
 #define SW_SHADEDOT_QUANT 16
 extern float r_avertexnormal_dots[SW_SHADEDOT_QUANT][256];
@@ -112,6 +115,12 @@ static void setup_view(const refdef_t *fd)
 		memset(sw_style_stamp, 0, sizeof(sw_style_stamp));
 		sw_style_frame = 1;
 	}
+	{
+		static cvar_t *sw_spans_cvar;
+		if (sw_spans_cvar == NULL)
+			sw_spans_cvar = sw_ri.Cvar_Get("r_swspans", "1", 0);
+		sw_spans_enabled_frame = (sw_spans_cvar != NULL && sw_spans_cvar->value != 0.0f && !sw_dbg_nospan);
+	}
 	AngleVectors(fd->viewangles, view_forward, view_right, view_up);
 	static int cached_width = -1, cached_height = -1;
 	static float cached_fov_x, cached_fov_y;
@@ -161,21 +170,21 @@ static sw_vertex_t world_to_view(const vec3_t point, const float s, const float 
 // (near plane or any side plane). Conservative in the keep direction.
 static qboolean sphere_outside_frustum(const vec3_t center, float radius)
 {
-	const vec3_t delta = {
-		center[0] - sw_refdef.vieworg[0],
-		center[1] - sw_refdef.vieworg[1],
-		center[2] - sw_refdef.vieworg[2]
-	};
-	const float vx = dot3(delta, view_right);
-	const float vy = dot3(delta, view_up);
-	const float vz = dot3(delta, view_forward);
+	const float dx = center[0] - sw_refdef.vieworg[0];
+	const float dy = center[1] - sw_refdef.vieworg[1];
+	const float dz = center[2] - sw_refdef.vieworg[2];
 	// Epsilon keeps the test conservative under float rounding of the
 	// center/delta chain: a grazing sphere is kept, never culled.
 	radius += 0.05f;
-	return vz + radius < SW_NEAR_CLIP ||
-		vx - frustum_kx1 * vz > radius * frustum_nx1 ||
-		frustum_kx0 * vz - vx > radius * frustum_nx0 ||
-		vy - frustum_ky1 * vz > radius * frustum_ny1 ||
+	const float vz = dx * view_forward[0] + dy * view_forward[1] + dz * view_forward[2];
+	if (vz + radius < SW_NEAR_CLIP)
+		return true;
+	const float vx = dx * view_right[0] + dy * view_right[1] + dz * view_right[2];
+	if (vx - frustum_kx1 * vz > radius * frustum_nx1 ||
+		frustum_kx0 * vz - vx > radius * frustum_nx0)
+		return true;
+	const float vy = dx * view_up[0] + dy * view_up[1] + dz * view_up[2];
+	return vy - frustum_ky1 * vz > radius * frustum_ny1 ||
 		frustum_ky0 * vz - vy > radius * frustum_ny0;
 }
 
@@ -316,7 +325,7 @@ static uint32_t sw_face_light_cache[(SW_LIGHT_CACHE_MAX + 2) * (SW_LIGHT_CACHE_M
 // Reciprocal table replaces the per-block integer divide of the span stepping
 // code ((u1-u0)*65536/len) with one float multiply: an fdiv is ~39 cycles on a
 // 486/Pentium and is worth hundreds of cycles per triangle on small spans.
-#define SW_INV_WIDTH_MAX 128
+#define SW_INV_WIDTH_MAX 320
 static float sw_inv_width[SW_INV_WIDTH_MAX + 1];
 static void sw_init_inv_width(void)
 {
@@ -341,6 +350,7 @@ typedef struct sw_face_light_store_s {
 	uint32_t *samples;
 	unsigned generation;
 	unsigned light_stamp;
+	unsigned single_style_ver;
 	int num_styles;
 	byte styles[MAXLIGHTMAPS];
 	int style_fixed[MAXLIGHTMAPS][3];
@@ -430,6 +440,8 @@ static void band_pack_light(const uint32_t *dense, const int lw, const int lh, u
 // nested-floor identity), bit-identical by construction.
 static byte sw_mul5shade[1024][32];
 static byte sw_mul6shade[1024][64];
+static uint16_t sw_mul5r_hi[256][32];
+static uint16_t sw_mul6g_mid[256][64];
 // Bits-below masks for the fused block kernel's per-word valid masks.
 // (non-static: only the asm kernel references it, so the compiler must emit it)
 uint32_t sw_lowmask_tab[33];
@@ -447,6 +459,14 @@ static void sw_shade_init(void)
 				sw_mul5shade[l][c] = (byte)min(v, 31u);
 			sw_mul6shade[l][c] = (byte)min(v, 63u);
 		}
+	for (int lq = 0; lq < 256; ++lq)
+	{
+		const int l = lq << 2;
+		for (int c = 0; c < 32; ++c)
+			sw_mul5r_hi[lq][c] = (uint16_t)((unsigned)sw_mul5shade[l][c] << 11);
+		for (int c = 0; c < 64; ++c)
+			sw_mul6g_mid[lq][c] = (uint16_t)((unsigned)sw_mul6shade[l][c] << 5);
+	}
 }
 
 // span_modulate with the light channels pre-unpacked (avoids re-extracting
@@ -468,6 +488,31 @@ static inline uint16_t span_modulate3(const uint16_t texel, const unsigned lr, c
 	return (uint16_t)((r << 11) | (g << 5) | b);
 }
 
+static inline unsigned sw_style_refresh(const int style_index)
+{
+	if (sw_style_stamp[style_index] != sw_style_frame)
+	{
+		const lightstyle_t *lightstyle = sw_refdef.lightstyles != NULL ? &sw_refdef.lightstyles[style_index] : NULL;
+		const int r = lightstyle != NULL ? sw_lrint(lightstyle->rgb[0] * 128.0f) : 128;
+		const int g = lightstyle != NULL ? sw_lrint(lightstyle->rgb[1] * 128.0f) : 128;
+		const int b = lightstyle != NULL ? sw_lrint(lightstyle->rgb[2] * 128.0f) : 128;
+		if (sw_style_ver[style_index] == 0 ||
+			sw_style_fixed[style_index][0] != r ||
+			sw_style_fixed[style_index][1] != g ||
+			sw_style_fixed[style_index][2] != b)
+		{
+			sw_style_fixed[style_index][0] = r;
+			sw_style_fixed[style_index][1] = g;
+			sw_style_fixed[style_index][2] = b;
+			if (++sw_style_ver_seq == 0)
+				sw_style_ver_seq = 1;
+			sw_style_ver[style_index] = sw_style_ver_seq;
+		}
+		sw_style_stamp[style_index] = sw_style_frame;
+	}
+	return sw_style_ver[style_index];
+}
+
 // Style factors (style * 128, fixed point) plus the style layer indexes a
 // face references. Doubles as the per-face rebuild signature for the
 // cross-frame light store: a face is rebuilt only when its own styles
@@ -479,15 +524,10 @@ static int face_style_signature(const dface_t *face, int style_fixed[MAXLIGHTMAP
 	for (int style = 0; style < MAXLIGHTMAPS && face->styles[style] != 255; ++style)
 	{
 		const int style_index = face->styles[style];
-		if (sw_style_stamp[style_index] != sw_style_frame)
-		{
-			const lightstyle_t *lightstyle = sw_refdef.lightstyles != NULL ? &sw_refdef.lightstyles[style_index] : NULL;
-			for (int channel = 0; channel < 3; ++channel)
-				sw_style_fixed[style_index][channel] = (int)((lightstyle != NULL ? lightstyle->rgb[channel] : 1.0f) * 128.0f + 0.5f);
-			sw_style_stamp[style_index] = sw_style_frame;
-		}
-		for (int channel = 0; channel < 3; ++channel)
-			style_fixed[num_styles][channel] = sw_style_fixed[style_index][channel];
+		(void)sw_style_refresh(style_index);
+		style_fixed[num_styles][0] = sw_style_fixed[style_index][0];
+		style_fixed[num_styles][1] = sw_style_fixed[style_index][1];
+		style_fixed[num_styles][2] = sw_style_fixed[style_index][2];
 		styles[num_styles] = face->styles[style];
 		++num_styles;
 	}
@@ -587,36 +627,55 @@ static sw_world_shade_slot_t sw_world_shade_cache[SW_WORLD_SHADE_SLOTS];
 static uint16_t sw_world_shade_scratch[256];
 static const sw_image_t *sw_world_shade_image;
 
-static void sw_world_build_shade_row(uint16_t row[256], const sw_image_t *image, const uint32_t light)
+static void sw_world_build_shade_row(uint16_t row[256], const sw_image_t *image, const uint32_t qlight)
 {
 	if (!sw_shade_ready)
 		sw_shade_init();
-	const byte *const mul5r = sw_mul5shade[(light >> 20) & 1023u];
-	const byte *const mul6g = sw_mul6shade[(light >> 10) & 1023u];
-	const byte *const mul5b = sw_mul5shade[light & 1023u];
+	const uint16_t *const r_hi = sw_mul5r_hi[(qlight >> 22) & 255u];
+	const uint16_t *const g_mid = sw_mul6g_mid[(qlight >> 12) & 255u];
+	const byte *const mul5b = sw_mul5shade[qlight & 1023u];
+	const uint16_t *const pal = image->pal565;
 	for (int i = 0; i < 256; ++i)
 	{
-		const uint16_t texel = image->pal565[i];
-		row[i] = (uint16_t)((mul5r[(texel >> 11) & 31u] << 11) |
-			(mul6g[(texel >> 5) & 63u] << 5) | mul5b[texel & 31u]);
+		const uint16_t texel = pal[i];
+		row[i] = (uint16_t)(r_hi[(texel >> 11) & 31u] |
+			g_mid[(texel >> 5) & 63u] | mul5b[texel & 31u]);
 	}
 }
 
 static byte sw_world_shade_rr[SW_WORLD_SHADE_SLOTS / 4];
 
+static const uint16_t *sw_world_shade_probe(const uint32_t light)
+{
+	const uint32_t qlight = light & ~((3u << 20) | (3u << 10) | 3u);
+	const unsigned set = (unsigned)(((uintptr_t)sw_world_shade_image >> 4) ^
+		((uintptr_t)sw_world_shade_image >> 13) ^ (qlight >> 2) ^ (qlight >> 16)) & ((SW_WORLD_SHADE_SLOTS / 4) - 1);
+	const unsigned base = set << 2;
+	for (int way = 0; way < 4; ++way)
+	{
+		sw_world_shade_slot_t *const entry = &sw_world_shade_cache[base + (unsigned)way];
+		if (entry->image == sw_world_shade_image && entry->light == qlight)
+		{
+			++sw_stats.bench_world_shade_hits;
+			return entry->row;
+		}
+	}
+	return NULL;
+}
+
 const uint16_t *sw_world_shade_row(const uint32_t light)
 {
-	// 4-way set-associative cache (1024 sets x 4 ways): bounded 4-probe lookup
-	// with round-robin eviction so dense outdoor maps (sstown) never degrade
-	// into 4096-slot linear scans.
+	// 4-way set-associative cache (1024 sets x 4 ways) with step-4 light
+	// quantization (129 levels/channel, 4x finer than RGB565's 5-6-5 bits).
+	const uint32_t qlight = light & ~((3u << 20) | (3u << 10) | 3u);
 	const unsigned set = (unsigned)(((uintptr_t)sw_world_shade_image >> 4) ^
-		((uintptr_t)sw_world_shade_image >> 13) ^ light ^ (light >> 16)) & ((SW_WORLD_SHADE_SLOTS / 4) - 1);
+		((uintptr_t)sw_world_shade_image >> 13) ^ (qlight >> 2) ^ (qlight >> 16)) & ((SW_WORLD_SHADE_SLOTS / 4) - 1);
 	const unsigned base = set << 2;
 	int empty = -1;
 	for (int way = 0; way < 4; ++way)
 	{
 		sw_world_shade_slot_t *const entry = &sw_world_shade_cache[base + (unsigned)way];
-		if (entry->image == sw_world_shade_image && entry->light == light)
+		if (entry->image == sw_world_shade_image && entry->light == qlight)
 		{
 			++sw_stats.bench_world_shade_hits;
 			return entry->row;
@@ -627,12 +686,158 @@ const uint16_t *sw_world_shade_row(const uint32_t light)
 	const int victim = empty >= 0 ? empty : (int)(sw_world_shade_rr[set]++ & 3u);
 	sw_world_shade_slot_t *const entry = &sw_world_shade_cache[base + (unsigned)victim];
 	entry->image = sw_world_shade_image;
-	entry->light = light;
-	sw_world_build_shade_row(entry->row, sw_world_shade_image, light);
+	entry->light = qlight;
+	sw_world_build_shade_row(entry->row, sw_world_shade_image, qlight);
 	++sw_stats.bench_world_shade_misses;
 	++sw_stats.bench_world_shade_builds;
 	return entry->row;
 }
+
+extern void sw_surf_blit_rect_pmmx(uint16_t *dst, const byte *src, const uint16_t *shade_row,
+	int dst_stride_bytes, int src_stride_bytes, int h, int w_quads);
+
+__asm__(
+	".intel_syntax noprefix\n"
+	".p2align 4\n"
+	".globl _sw_surf_blit_rect_pmmx\n"
+	"_sw_surf_blit_rect_pmmx:\n"
+	"push ebp\n"
+	"push ebx\n"
+	"push esi\n"
+	"push edi\n"
+	"mov edi, DWORD PTR [esp+20]\n" /* dst */
+	"mov esi, DWORD PTR [esp+24]\n" /* src */
+	"mov ebx, DWORD PTR [esp+28]\n" /* shade_row */
+	"mov ebp, DWORD PTR [esp+40]\n" /* h */
+	"mov eax, DWORD PTR [esp+44]\n" /* w_quads */
+	"cmp eax, 4\n"
+	"je sw_sb_row16\n"
+	"cmp eax, 2\n"
+	"je sw_sb_row8\n"
+	"sw_sb_row4:\n"
+	"mov eax, DWORD PTR [esi+0]\n"
+	"movzx ecx, al\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+0], dx\n"
+	"movzx ecx, ah\n"
+	"shr eax, 16\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+2], dx\n"
+	"movzx ecx, al\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+4], dx\n"
+	"movzx ecx, ah\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+6], dx\n"
+	"add edi, DWORD PTR [esp+32]\n"
+	"add esi, DWORD PTR [esp+36]\n"
+	"dec ebp\n"
+	"jnz sw_sb_row4\n"
+	"jmp sw_sb_done\n"
+	".p2align 4\n"
+	"sw_sb_row8:\n"
+	"mov eax, DWORD PTR [esi+0]\n"
+	"movzx ecx, al\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+0], dx\n"
+	"movzx ecx, ah\n"
+	"shr eax, 16\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+2], dx\n"
+	"movzx ecx, al\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+4], dx\n"
+	"movzx ecx, ah\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+6], dx\n"
+	"mov eax, DWORD PTR [esi+4]\n"
+	"movzx ecx, al\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+8], dx\n"
+	"movzx ecx, ah\n"
+	"shr eax, 16\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+10], dx\n"
+	"movzx ecx, al\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+12], dx\n"
+	"movzx ecx, ah\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+14], dx\n"
+	"add edi, DWORD PTR [esp+32]\n"
+	"add esi, DWORD PTR [esp+36]\n"
+	"dec ebp\n"
+	"jnz sw_sb_row8\n"
+	"jmp sw_sb_done\n"
+	".p2align 4\n"
+	"sw_sb_row16:\n"
+	"mov eax, DWORD PTR [esi+0]\n"
+	"movzx ecx, al\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+0], dx\n"
+	"movzx ecx, ah\n"
+	"shr eax, 16\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+2], dx\n"
+	"movzx ecx, al\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+4], dx\n"
+	"movzx ecx, ah\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+6], dx\n"
+	"mov eax, DWORD PTR [esi+4]\n"
+	"movzx ecx, al\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+8], dx\n"
+	"movzx ecx, ah\n"
+	"shr eax, 16\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+10], dx\n"
+	"movzx ecx, al\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+12], dx\n"
+	"movzx ecx, ah\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+14], dx\n"
+	"mov eax, DWORD PTR [esi+8]\n"
+	"movzx ecx, al\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+16], dx\n"
+	"movzx ecx, ah\n"
+	"shr eax, 16\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+18], dx\n"
+	"movzx ecx, al\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+20], dx\n"
+	"movzx ecx, ah\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+22], dx\n"
+	"mov eax, DWORD PTR [esi+12]\n"
+	"movzx ecx, al\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+24], dx\n"
+	"movzx ecx, ah\n"
+	"shr eax, 16\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+26], dx\n"
+	"movzx ecx, al\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+28], dx\n"
+	"movzx ecx, ah\n"
+	"mov dx, WORD PTR [ebx+ecx*2]\n"
+	"mov WORD PTR [edi+30], dx\n"
+	"add edi, DWORD PTR [esp+32]\n"
+	"add esi, DWORD PTR [esp+36]\n"
+	"dec ebp\n"
+	"jnz sw_sb_row16\n"
+	"sw_sb_done:\n"
+	"pop edi\n"
+	"pop esi\n"
+	"pop ebx\n"
+	"pop ebp\n"
+	"ret\n"
+	".att_syntax prefix\n");
 
 void SW_WorldShadeCacheReset(void)
 {
@@ -686,36 +891,40 @@ static sw_surf_entry_t *sw_get_face_surface(const int face_index, const int mip,
 	const int base_ty = light_min_t >> mip;
 	const int light_stride = light_width + 2;
 	const uint16_t *const pal = image->pal565;
-	if (cell_sz == 16)
+	const int stride_bytes = stride * 2;
+	if (cell_sz >= 8)
 	{
+		const int w_quads = cell_sz >> 2;
 		for (int ct = 0; ct < light_height; ++ct)
 		{
 			const uint32_t *const lrow = light_cache + (ct + 1) * light_stride + 1;
-			const int dst_y0 = ct * 16;
+			const int dst_y0 = ct * cell_sz;
+			const int ty0 = base_ty + dst_y0;
+			const int ty_start = ty0 & mmask_h;
+			const int h1 = ty_start + cell_sz <= mh ? cell_sz : (mh - ty_start);
+			const int h2 = cell_sz - h1;
 			for (int cs = 0; cs < light_width; ++cs)
 			{
 				const uint16_t *const shade_row = sw_world_shade_row(lrow[cs]);
-				const int dst_x0 = cs * 16;
+				const int dst_x0 = cs * cell_sz;
 				const int tx0 = base_tx + dst_x0;
-				const int ty0 = base_ty + dst_y0;
-				if (((tx0 & mmask_w) + 16) <= mw)
+				const int tx_start = tx0 & mmask_w;
+				if (tx_start + cell_sz <= mw)
 				{
-					const int tx_start = tx0 & mmask_w;
-					for (int ly = 0; ly < 16; ++ly)
-					{
-						const byte *const srow = src + ((ty0 + ly) & mmask_h) * mw + tx_start;
-						uint16_t *const drow = pixels + (dst_y0 + ly) * stride + dst_x0;
-						for (int lx = 0; lx < 16; ++lx)
-							drow[lx] = shade_row[srow[lx]];
-					}
+					uint16_t *const dst0 = pixels + dst_y0 * stride + dst_x0;
+					sw_surf_blit_rect_pmmx(dst0, src + ty_start * mw + tx_start, shade_row,
+						stride_bytes, mw, h1, w_quads);
+					if (h2 > 0)
+						sw_surf_blit_rect_pmmx(dst0 + h1 * stride, src + tx_start, shade_row,
+							stride_bytes, mw, h2, w_quads);
 				}
 				else
 				{
-					for (int ly = 0; ly < 16; ++ly)
+					for (int ly = 0; ly < cell_sz; ++ly)
 					{
 						const byte *const srow = src + ((ty0 + ly) & mmask_h) * mw;
 						uint16_t *const drow = pixels + (dst_y0 + ly) * stride + dst_x0;
-						for (int lx = 0; lx < 16; ++lx)
+						for (int lx = 0; lx < cell_sz; ++lx)
 							drow[lx] = shade_row[srow[(tx0 + lx) & mmask_w]];
 					}
 				}
@@ -724,21 +933,39 @@ static sw_surf_entry_t *sw_get_face_surface(const int face_index, const int mip,
 	}
 	else
 	{
-		// For mip 1..3 (cell_sz = 8, 4, 2 -> 64, 16, 4 texels/cell), shade texels
-		// directly instead of building a 256-entry palette row per cell.
+		// For mip 2..3 (cell_sz = 4, 2 -> 16, 4 texels/cell): use a cached
+		// shade row if already hot (zero cache pollution), else shade directly.
 		for (int ct = 0; ct < light_height; ++ct)
 		{
 			const uint32_t *const lrow = light_cache + (ct + 1) * light_stride + 1;
 			const int dst_y0 = ct * cell_sz;
+			const int ty0 = base_ty + dst_y0;
+			const int ty_start = ty0 & mmask_h;
+			const int h1 = ty_start + cell_sz <= mh ? cell_sz : (mh - ty_start);
+			const int h2 = cell_sz - h1;
 			for (int cs = 0; cs < light_width; ++cs)
 			{
 				const uint32_t light = lrow[cs];
-				const byte *const mul5r = sw_mul5shade[(light >> 20) & 1023u];
-				const byte *const mul6g = sw_mul6shade[(light >> 10) & 1023u];
-				const byte *const mul5b = sw_mul5shade[light & 1023u];
 				const int dst_x0 = cs * cell_sz;
 				const int tx0 = base_tx + dst_x0;
-				const int ty0 = base_ty + dst_y0;
+				const int tx_start = tx0 & mmask_w;
+				if (cell_sz == 4 && tx_start + 4 <= mw)
+				{
+					const uint16_t *const cached_row = sw_world_shade_probe(light);
+					if (cached_row != NULL)
+					{
+						uint16_t *const dst0 = pixels + dst_y0 * stride + dst_x0;
+						sw_surf_blit_rect_pmmx(dst0, src + ty_start * mw + tx_start, cached_row,
+							stride_bytes, mw, h1, 1);
+						if (h2 > 0)
+							sw_surf_blit_rect_pmmx(dst0 + h1 * stride, src + tx_start, cached_row,
+								stride_bytes, mw, h2, 1);
+						continue;
+					}
+				}
+				const uint16_t *const r_hi = sw_mul5r_hi[(light >> 22) & 255u];
+				const uint16_t *const g_mid = sw_mul6g_mid[(light >> 12) & 255u];
+				const byte *const mul5b = sw_mul5shade[light & 1023u];
 				for (int ly = 0; ly < cell_sz; ++ly)
 				{
 					const byte *const srow = src + ((ty0 + ly) & mmask_h) * mw;
@@ -746,8 +973,8 @@ static sw_surf_entry_t *sw_get_face_surface(const int face_index, const int mip,
 					for (int lx = 0; lx < cell_sz; ++lx)
 					{
 						const uint16_t texel = pal[srow[(tx0 + lx) & mmask_w]];
-						drow[lx] = (uint16_t)((mul5r[(texel >> 11) & 31u] << 11) |
-							(mul6g[(texel >> 5) & 63u] << 5) | mul5b[texel & 31u]);
+						drow[lx] = (uint16_t)(r_hi[(texel >> 11) & 31u] |
+							g_mid[(texel >> 5) & 63u] | mul5b[texel & 31u]);
 					}
 				}
 			}
@@ -1562,9 +1789,6 @@ __asm__(
 	"sw_sf_not_all_empty:\n"
 	"mov DWORD PTR [esp+28], ebx\n"                 /* save word */
 	"or ebx, edx\n"
-	"mov DWORD PTR [esp+32], ebx\n"                 /* word | valid */
-	"mov ebx, DWORD PTR [esp+8]\n"
-	"mov ebx, DWORD PTR [esp+32]\n"
 	"push edx\n"
 	"mov edx, DWORD PTR [esp+12]\n"                 /* cw (shifted +4 by push!) */
 	"mov DWORD PTR [edx], ebx\n"                    /* *cw = word | valid */
@@ -1794,10 +2018,297 @@ static void sw_world_patch_surface(const uint16_t *pixels, const byte stride_shi
 	__asm__ volatile("jmp 1f\n1:" ::: "memory");
 }
 
-static void draw_face_spans(const screen_vertex_t *verts, const int n, const sw_image_t *image,
-	const sw_bsp_t *bsp, const dface_t *face, const float texture_min_s, const float texture_min_t,
+static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t *verts, const int n,
+	const screen_vertex_t *v0, const sw_surf_entry_t *surf, const int surf_mip,
+	const float texture_min_s, const float texture_min_t,
+	const float gradient_uz_x, const float gradient_uz_y,
+	const float gradient_vz_x, const float gradient_vz_y,
+	const float gradient_w_x, const float gradient_w_y,
+	const int scan_first, const int scan_last, const int top, const int bottom)
+{
+	const int face_ikey_step = sw_lrint(gradient_w_x * SW_DEPTH_SCALE);
+	sw_world_surf_ctx.ikey_step = face_ikey_step;
+
+	const float mip_scale = 1.0f / (float)(1 << surf_mip);
+	const float s_v0_uz = (v0->s_over_z - texture_min_s * v0->inverse_z) * mip_scale;
+	const float s_guz_x = (gradient_uz_x - texture_min_s * gradient_w_x) * mip_scale;
+	const float s_guz_y = (gradient_uz_y - texture_min_s * gradient_w_y) * mip_scale;
+	const float s_v0_vz = (v0->t_over_z - texture_min_t * v0->inverse_z) * mip_scale;
+	const float s_gvz_x = (gradient_vz_x - texture_min_t * gradient_w_x) * mip_scale;
+	const float s_gvz_y = (gradient_vz_y - texture_min_t * gradient_w_y) * mip_scale;
+	const int max_u_fp = (surf->surf_w << 16) - 128;
+	const int max_v_fp = (surf->surf_h << 16) - 128;
+	const int u_lshift = (32 - (int)surf->stride_shift) - 16;
+	const float gw_abs = fabsf(gradient_w_x);
+	const qboolean flat_z_face = gw_abs < 1e-7f;
+	const qboolean ftb_mask = sw_world_ftb_mask_active;
+
+	int left_prev = top, left_cur = top;
+	int right_prev = top, right_cur = top;
+	float left_x = 0.0f, right_x = 0.0f, left_slope = 0.0f, right_slope = 0.0f;
+	int left_ix = 0, right_ix = 0, left_istep = 0, right_istep = 0;
+	qboolean edges_fixed = false;
+	int y = scan_first;
+	while (left_cur != bottom && verts[left_cur].y <= (y + 0.5f))
+	{
+		left_prev = left_cur;
+		left_cur = (left_cur + 1) % n;
+	}
+	while (right_cur != bottom && verts[right_cur].y <= (y + 0.5f))
+	{
+		right_prev = right_cur;
+		right_cur = (right_cur + n - 1) % n;
+	}
+	{
+		const screen_vertex_t *lp0 = &verts[left_prev], *lp1 = &verts[left_cur];
+		const screen_vertex_t *rp0 = &verts[right_prev], *rp1 = &verts[right_cur];
+		left_slope = (lp1->y > lp0->y) ? (lp1->x - lp0->x) / (lp1->y - lp0->y) : 0.0f;
+		left_x = lp0->x + (lp1->y > lp0->y ? ((y + 0.5f) - lp0->y) * left_slope : 0.0f);
+		right_slope = (rp1->y > rp0->y) ? (rp1->x - rp0->x) / (rp1->y - rp0->y) : 0.0f;
+		right_x = rp0->x + (rp1->y > rp0->y ? ((y + 0.5f) - rp0->y) * right_slope : 0.0f);
+		edges_fixed = fabsf(left_x) < 16000.0f && fabsf(left_slope) < 8192.0f &&
+			fabsf(right_x) < 16000.0f && fabsf(right_slope) < 8192.0f;
+		if (edges_fixed)
+		{
+			left_ix = sw_lrint(left_x * 65536.0f);
+			left_istep = sw_lrint(left_slope * 65536.0f);
+			right_ix = sw_lrint(right_x * 65536.0f);
+			right_istep = sw_lrint(right_slope * 65536.0f);
+		}
+	}
+
+	const float x_org = 0.5f - v0->x;
+	const float y_org = (float)y + 0.5f - v0->y;
+	float base_uz = s_v0_uz + s_guz_x * x_org + s_guz_y * y_org;
+	float base_vz = s_v0_vz + s_gvz_x * x_org + s_gvz_y * y_org;
+	float base_w = v0->inverse_z + gradient_w_x * x_org + gradient_w_y * y_org;
+	uint16_t *fb_row = sw_color + (size_t)y * (size_t)sw_width;
+	uint32_t *zb_row = sw_depth + (size_t)y * (size_t)sw_width;
+
+	while (y <= scan_last)
+	{
+		if (left_cur == bottom && right_cur == bottom && verts[bottom].y < (y + 0.5f) - 1.0f)
+			break;
+		int phase_last = scan_last;
+		if (left_cur != bottom)
+			phase_last = min(phase_last, sw_ceil_int(verts[left_cur].y - 0.5f) - 1);
+		if (right_cur != bottom)
+			phase_last = min(phase_last, sw_ceil_int(verts[right_cur].y - 0.5f) - 1);
+		if (phase_last < y)
+			phase_last = y;
+		for (; y <= phase_last; ++y, base_uz += s_guz_y, base_vz += s_gvz_y, base_w += gradient_w_y,
+			fb_row += sw_width, zb_row += sw_width)
+		{
+			++sw_stats.bench_world_spans;
+			int xa, xb;
+			if (edges_fixed)
+			{
+				const int min_ix = left_ix < right_ix ? left_ix : right_ix;
+				const int max_ix = left_ix > right_ix ? left_ix : right_ix;
+				xa = ClampI((min_ix + 0x7FFF) >> 16, 0, sw_width - 1);
+				xb = ClampI(((max_ix + 0x7FFF) >> 16) - 1, 0, sw_width - 1);
+				left_ix += left_istep;
+				right_ix += right_istep;
+			}
+			else
+			{
+				xa = ClampI(sw_ceil_int(min(left_x, right_x) - 0.5f), 0, sw_width - 1);
+				xb = ClampI(sw_ceil_int(max(left_x, right_x) - 0.5f) - 1, 0, sw_width - 1);
+			}
+			left_x += left_slope;
+			right_x += right_slope;
+			if (xa > xb)
+				continue;
+
+			const int span_len = xb - xa + 1;
+			uint32_t *const cw = sw_covermask[y];
+			if (ftb_mask)
+			{
+				const int w0 = xa >> 5, w1 = xb >> 5;
+				qboolean covered = false;
+				if (w0 == w1)
+				{
+					const uint32_t mask = (~sw_lowmask_tab[xa & 31]) & sw_lowmask_tab[(xb & 31) + 1];
+					covered = (cw[w0] & mask) == mask;
+				}
+				else
+				{
+					const uint32_t m0 = ~sw_lowmask_tab[xa & 31];
+					if ((cw[w0] & m0) == m0)
+					{
+						int wi = w0 + 1;
+						while (wi < w1 && cw[wi] == 0xFFFFFFFFu)
+							++wi;
+						if (wi == w1)
+						{
+							const uint32_t m1 = sw_lowmask_tab[(xb & 31) + 1];
+							covered = (cw[w1] & m1) == m1;
+						}
+					}
+				}
+				if (covered)
+				{
+					sw_stats.bench_world_zreject += (unsigned)span_len;
+					sw_stats.bench_pixels_world += (unsigned)span_len;
+					sw_stats.bench_walked_world += (unsigned)span_len;
+					continue;
+				}
+			}
+
+			const float fxa = (float)xa;
+			float w = flat_z_face ? base_w : (base_w + gradient_w_x * fxa);
+			if (w <= 0.0f)
+				return;
+			float uz = base_uz + s_guz_x * fxa;
+			float vz = base_vz + s_gvz_x * fxa;
+			const float iz0 = 1.0f / w;
+			const float su0_f = uz * iz0;
+			const float sv0_f = vz * iz0;
+
+			// Single-divide fast path: horizontal floors/ceilings, straight-on walls,
+			// and short spans (<= 1.5% depth variation across the entire span).
+			if (flat_z_face || gw_abs * (float)span_len <= 0.015f * w)
+			{
+				const float dsu = flat_z_face ? (s_guz_x * iz0) : ((s_guz_x - su0_f * gradient_w_x) * iz0);
+				const float dsv = flat_z_face ? (s_gvz_x * iz0) : ((s_gvz_x - sv0_f * gradient_w_x) * iz0);
+				const int iu0 = sw_lrint(su0_f * 65536.0f);
+				const int iv0 = sw_lrint(sv0_f * 65536.0f);
+				const int diu = sw_lrint(dsu * 65536.0f);
+				const int div = sw_lrint(dsv * 65536.0f);
+				const int iu_end = iu0 + diu * (span_len - 1);
+				const int iv_end = iv0 + div * (span_len - 1);
+				if ((unsigned)iu0 <= (unsigned)max_u_fp && (unsigned)iu_end <= (unsigned)max_u_fp &&
+					(unsigned)iv0 <= (unsigned)max_v_fp && (unsigned)iv_end <= (unsigned)max_v_fp)
+				{
+					++sw_stats.bench_world_blocks;
+					sw_world_surf_ctx.fb = fb_row + xa;
+					sw_world_surf_ctx.zb = zb_row + xa;
+					sw_world_surf_ctx.cw = cw + (xa >> 5);
+					sw_world_surf_ctx.n = span_len;
+					sw_world_surf_ctx.x0_shift = xa & 31;
+					sw_world_surf_ctx.iu = (uint32_t)iu0 << u_lshift;
+					sw_world_surf_ctx.iv = (uint32_t)iv0 << 8;
+					sw_world_surf_ctx.iu_step = (int)((uint32_t)diu << u_lshift);
+					sw_world_surf_ctx.iv_step = (int)((uint32_t)div << 8);
+					sw_world_surf_ctx.ikey = sw_depth_key(w);
+					sw_world_surf_ctx.depth_writes = 0;
+					if (ftb_mask)
+						sw_world_paint_surf_block_pmmx();
+					else
+						sw_world_paint_surf_zrun_pmmx();
+					const unsigned blk_writes = sw_world_surf_ctx.depth_writes;
+					sw_stats.depth_writes += blk_writes;
+					sw_stats.bench_world_zaccepted += blk_writes;
+					sw_stats.bench_world_zreject += (unsigned)span_len - blk_writes;
+					sw_stats.bench_pixels_world += (unsigned)span_len;
+					sw_stats.bench_walked_world += (unsigned)span_len;
+					continue;
+				}
+			}
+
+			int iu0 = sw_lrint(su0_f * 65536.0f);
+			if (iu0 < 128) iu0 = 128;
+			else if (iu0 > max_u_fp) iu0 = max_u_fp;
+			int iv0 = sw_lrint(sv0_f * 65536.0f);
+			if (iv0 < 128) iv0 = 128;
+			else if (iv0 > max_v_fp) iv0 = max_v_fp;
+
+			int x = xa;
+			int remaining = span_len;
+			while (remaining > 0)
+			{
+				++sw_stats.bench_world_blocks;
+				const int block = remaining <= SW_WORLD_SPAN_STEP ? remaining : SW_WORLD_SPAN_STEP;
+				if (w <= 0.0f)
+					return;
+				const float fblock = (float)block;
+				const float w_end = w + gradient_w_x * fblock;
+				const float iz1 = 1.0f / (w_end > 1e-20f ? w_end : 1e-20f);
+				const float uz_next = uz + s_guz_x * fblock;
+				const float vz_next = vz + s_gvz_x * fblock;
+				int iu1 = sw_lrint(uz_next * iz1 * 65536.0f);
+				if (iu1 < 128) iu1 = 128;
+				else if (iu1 > max_u_fp) iu1 = max_u_fp;
+				int iv1 = sw_lrint(vz_next * iz1 * 65536.0f);
+				if (iv1 < 128) iv1 = 128;
+				else if (iv1 > max_v_fp) iv1 = max_v_fp;
+				const float inv_blk = SW_INV_WIDTH(block);
+				sw_world_surf_ctx.fb = fb_row + x;
+				sw_world_surf_ctx.zb = zb_row + x;
+				sw_world_surf_ctx.cw = cw + (x >> 5);
+				sw_world_surf_ctx.n = block;
+				sw_world_surf_ctx.x0_shift = x & 31;
+				sw_world_surf_ctx.iu = (uint32_t)iu0 << u_lshift;
+				sw_world_surf_ctx.iv = (uint32_t)iv0 << 8;
+				sw_world_surf_ctx.iu_step = (int)((uint32_t)sw_lrint((float)(iu1 - iu0) * inv_blk) << u_lshift);
+				sw_world_surf_ctx.iv_step = (int)((uint32_t)sw_lrint((float)(iv1 - iv0) * inv_blk) << 8);
+				sw_world_surf_ctx.ikey = sw_depth_key(w);
+				sw_world_surf_ctx.depth_writes = 0;
+				if (ftb_mask)
+					sw_world_paint_surf_block_pmmx();
+				else
+					sw_world_paint_surf_zrun_pmmx();
+				const unsigned blk_writes = sw_world_surf_ctx.depth_writes;
+				sw_stats.depth_writes += blk_writes;
+				sw_stats.bench_world_zaccepted += blk_writes;
+				sw_stats.bench_world_zreject += (unsigned)block - blk_writes;
+				sw_stats.bench_pixels_world += (unsigned)block;
+				uz = uz_next;
+				vz = vz_next;
+				iu0 = iu1;
+				iv0 = iv1;
+				w = w_end;
+				x += block;
+				remaining -= block;
+			}
+			sw_stats.bench_walked_world += (unsigned)span_len;
+		}
+		if (y > scan_last)
+			break;
+		qboolean edge_changed = false;
+		if (left_cur != bottom && verts[left_cur].y <= (y + 0.5f))
+		{
+			do {
+				left_prev = left_cur;
+				left_cur = (left_cur + 1) % n;
+			} while (left_cur != bottom && verts[left_cur].y <= (y + 0.5f));
+			const screen_vertex_t *lp0 = &verts[left_prev], *lp1 = &verts[left_cur];
+			left_slope = (lp1->y > lp0->y) ? (lp1->x - lp0->x) / (lp1->y - lp0->y) : 0.0f;
+			left_x = lp0->x + (lp1->y > lp0->y ? ((y + 0.5f) - lp0->y) * left_slope : 0.0f);
+			edge_changed = true;
+		}
+		if (right_cur != bottom && verts[right_cur].y <= (y + 0.5f))
+		{
+			do {
+				right_prev = right_cur;
+				right_cur = (right_cur + n - 1) % n;
+			} while (right_cur != bottom && verts[right_cur].y <= (y + 0.5f));
+			const screen_vertex_t *rp0 = &verts[right_prev], *rp1 = &verts[right_cur];
+			right_slope = (rp1->y > rp0->y) ? (rp1->x - rp0->x) / (rp1->y - rp0->y) : 0.0f;
+			right_x = rp0->x + (rp1->y > rp0->y ? ((y + 0.5f) - rp0->y) * right_slope : 0.0f);
+			edge_changed = true;
+		}
+		if (edge_changed)
+		{
+			edges_fixed = fabsf(left_x) < 16000.0f && fabsf(left_slope) < 8192.0f &&
+				fabsf(right_x) < 16000.0f && fabsf(right_slope) < 8192.0f;
+			if (edges_fixed)
+			{
+				left_ix = sw_lrint(left_x * 65536.0f);
+				left_istep = sw_lrint(left_slope * 65536.0f);
+				right_ix = sw_lrint(right_x * 65536.0f);
+				right_istep = sw_lrint(right_slope * 65536.0f);
+			}
+		}
+	}
+	++sw_stats.triangles;
+}
+
+static __attribute__((noinline)) void draw_face_spans(const screen_vertex_t *verts, const int n,
+	const sw_image_t *image, const sw_bsp_t *bsp, const dface_t *face,
+	const float texture_min_s, const float texture_min_t,
 	const int light_width, const int light_height, const float alpha, const int face_index,
-	const qboolean alpha_test)
+	const qboolean alpha_test, const qboolean light_alias_known)
 {
 	sw_tag_face_paint_count = 0;
 	if (n < 3 || image == NULL || image->pixels == NULL)
@@ -1842,19 +2353,59 @@ static void draw_face_spans(const screen_vertex_t *verts, const int n, const sw_
 		const int first_y = sw_floor_int(max(0.0f, min(miny - 1.0f, (float)(sw_height - 1))));
 		const int last_y = sw_ceil_int(max(0.0f, min(maxy + 1.0f, (float)(sw_height - 1))));
 		const int first_word = first_x >> 5, last_word = last_x >> 5;
+		const uint32_t m0 = 0xFFFFFFFFu << (first_x & 31);
+		const uint32_t m1 = 0xFFFFFFFFu >> (31 - (last_x & 31));
 		qboolean covered = true;
-		for (int y = first_y; y <= last_y && covered; ++y)
-			for (int word = first_word; word <= last_word; ++word)
+		if (first_word == last_word)
+		{
+			const uint32_t mask = m0 & m1;
+			if ((sw_covermask[first_y][first_word] & mask) != mask ||
+				(sw_covermask[last_y][first_word] & mask) != mask ||
+				(sw_covermask[(first_y + last_y) >> 1][first_word] & mask) != mask)
+				covered = false;
+			else
+				for (int y = first_y + 1; y < last_y; ++y)
+					if ((sw_covermask[y][first_word] & mask) != mask)
+					{
+						covered = false;
+						break;
+					}
+		}
+		else
+		{
+			const int mid_y = (first_y + last_y) >> 1;
+			const int probes[3] = { first_y, last_y, mid_y };
+			for (int p = 0; p < 3 && covered; ++p)
 			{
-				uint32_t mask = 0xFFFFFFFFu;
-				if (word == first_word) mask <<= first_x & 31;
-				if (word == last_word) mask &= 0xFFFFFFFFu >> (31 - (last_x & 31));
-				if ((sw_covermask[y][word] & mask) != mask)
+				const uint32_t *const row = sw_covermask[probes[p]];
+				if ((row[first_word] & m0) != m0 || (row[last_word] & m1) != m1)
 				{
 					covered = false;
 					break;
 				}
+				for (int w = first_word + 1; w < last_word; ++w)
+					if (row[w] != 0xFFFFFFFFu)
+					{
+						covered = false;
+						break;
+					}
 			}
+			for (int y = first_y + 1; y < last_y && covered; ++y)
+			{
+				const uint32_t *const row = sw_covermask[y];
+				if ((row[first_word] & m0) != m0 || (row[last_word] & m1) != m1)
+				{
+					covered = false;
+					break;
+				}
+				for (int w = first_word + 1; w < last_word; ++w)
+					if (row[w] != 0xFFFFFFFFu)
+					{
+						covered = false;
+						break;
+					}
+			}
+		}
 		if (covered)
 			return;
 	}
@@ -1922,14 +2473,18 @@ static void draw_face_spans(const screen_vertex_t *verts, const int n, const sw_
 	// carry light == texture coords bitwise, the two light gradient chains
 	// are bit-identical to the texture chains and alias away (FLOWING's
 	// constant scroll breaks the equality and keeps the full path).
-	qboolean light_alias = true;
-	for (int i = 0; i < n; ++i)
-		if (verts[i].s_over_z != verts[i].light_s_over_z ||
-			verts[i].t_over_z != verts[i].light_t_over_z)
-		{
-			light_alias = false;
-			break;
-		}
+	qboolean light_alias = light_alias_known;
+	if (!light_alias)
+	{
+		light_alias = true;
+		for (int i = 0; i < n; ++i)
+			if (verts[i].s_over_z != verts[i].light_s_over_z ||
+				verts[i].t_over_z != verts[i].light_t_over_z)
+			{
+				light_alias = false;
+				break;
+			}
+	}
 	SW_GRADIENT(s_over_z, gradient_uz_x, gradient_uz_y);
 	SW_GRADIENT(t_over_z, gradient_vz_x, gradient_vz_y);
 	SW_GRADIENT(inverse_z, gradient_w_x, gradient_w_y);
@@ -1964,39 +2519,57 @@ static void draw_face_spans(const screen_vertex_t *verts, const int n, const sw_
 			sw_face_light_store_count = face_index + 1;
 		}
 		sw_face_light_store_t *store = &sw_face_light_stores[face_index];
-		byte want_styles[MAXLIGHTMAPS];
-		int want_fixed[MAXLIGHTMAPS][3];
-		const int want_num_styles = face_style_signature(face, want_fixed, want_styles);
-		qboolean stale = store->generation != sw_face_light_generation || store->samples == NULL ||
-			store->light_width != light_width || store->light_height != light_height ||
-			store->num_styles != want_num_styles;
-		if (!stale)
-			for (int s = 0; s < want_num_styles; ++s)
-				if (store->styles[s] != want_styles[s] || store->style_fixed[s][0] != want_fixed[s][0] ||
-					store->style_fixed[s][1] != want_fixed[s][1] || store->style_fixed[s][2] != want_fixed[s][2])
-				{
-					stale = true;
-					break;
-				}
-		if (stale)
+		// Fast O(1) freshness check for the ~90% of faces with a single lightstyle.
+		qboolean fresh = false;
+		if (face->styles[0] != 255 && face->styles[1] == 255)
 		{
-			uint32_t *grown = realloc(store->samples,
-				sizeof(*store->samples) * (size_t)(light_width + 2) * (size_t)(light_height + 2));
-			if (grown == NULL)
-				return;
-			store->samples = grown;
-			store->light_width = light_width;
-			store->light_height = light_height;
-			if (!build_face_light(bsp, face, light_width, light_height, sw_face_light_dense))
-				return;
-			band_pack_light(sw_face_light_dense, light_width, light_height, store->samples);
-			store->num_styles = want_num_styles;
-			memcpy(store->styles, want_styles, sizeof(store->styles));
-			memcpy(store->style_fixed, want_fixed, sizeof(store->style_fixed));
-			store->generation = sw_face_light_generation;
-			if (++sw_face_light_stamp_seq == 0)
-				sw_face_light_stamp_seq = 1;
-			store->light_stamp = sw_face_light_stamp_seq;
+			const int s0 = face->styles[0];
+			const unsigned ver = sw_style_refresh(s0);
+			if (store->generation == sw_face_light_generation && store->samples != NULL &&
+				store->light_width == light_width && store->light_height == light_height &&
+				store->num_styles == 1 && store->styles[0] == (byte)s0 &&
+				store->single_style_ver == ver)
+				fresh = true;
+		}
+		if (!fresh)
+		{
+			byte want_styles[MAXLIGHTMAPS];
+			int want_fixed[MAXLIGHTMAPS][3];
+			const int want_num_styles = face_style_signature(face, want_fixed, want_styles);
+			qboolean stale = store->generation != sw_face_light_generation || store->samples == NULL ||
+				store->light_width != light_width || store->light_height != light_height ||
+				store->num_styles != want_num_styles;
+			if (!stale)
+				for (int s = 0; s < want_num_styles; ++s)
+					if (store->styles[s] != want_styles[s] || store->style_fixed[s][0] != want_fixed[s][0] ||
+						store->style_fixed[s][1] != want_fixed[s][1] || store->style_fixed[s][2] != want_fixed[s][2])
+					{
+						stale = true;
+						break;
+					}
+			if (stale)
+			{
+				uint32_t *grown = realloc(store->samples,
+					sizeof(*store->samples) * (size_t)(light_width + 2) * (size_t)(light_height + 2));
+				if (grown == NULL)
+					return;
+				store->samples = grown;
+				store->light_width = light_width;
+				store->light_height = light_height;
+				if (!build_face_light(bsp, face, light_width, light_height, sw_face_light_dense))
+					return;
+				band_pack_light(sw_face_light_dense, light_width, light_height, store->samples);
+				store->num_styles = want_num_styles;
+				memcpy(store->styles, want_styles, sizeof(store->styles));
+				memcpy(store->style_fixed, want_fixed, sizeof(store->style_fixed));
+				store->generation = sw_face_light_generation;
+				store->single_style_ver = (want_num_styles == 1) ? sw_style_ver[want_styles[0]] : 0;
+				if (++sw_face_light_stamp_seq == 0)
+					sw_face_light_stamp_seq = 1;
+				store->light_stamp = sw_face_light_stamp_seq;
+			}
+			else if (want_num_styles == 1)
+				store->single_style_ver = sw_style_ver[want_styles[0]];
 		}
 		light_cache = store->samples;
 		face_light_stamp = store->light_stamp;
@@ -2039,9 +2612,9 @@ static void draw_face_spans(const screen_vertex_t *verts, const int n, const sw_
 			const float gx = max(fabsf(gradient_uz_x - u_n * gradient_w_x), fabsf(gradient_vz_x - v_n * gradient_w_x));
 			const float gy = max(fabsf(gradient_uz_y - u_n * gradient_w_y), fabsf(gradient_vz_y - v_n * gradient_w_y));
 			const float gmax = max(gx, gy);
-			if (gmax >= 6.0f * wmax) surf_mip = 3;
-			else if (gmax >= 3.0f * wmax) surf_mip = 2;
-			else if (gmax >= 1.5f * wmax) surf_mip = 1;
+			if (gmax >= 4.0f * wmax) surf_mip = 3;
+			else if (gmax >= 2.0f * wmax) surf_mip = 2;
+			else if (gmax >= 1.0f * wmax) surf_mip = 1;
 		}
 		if (surf_mip >= image->num_mips)
 			surf_mip = image->num_mips - 1;
@@ -2051,16 +2624,6 @@ static void draw_face_spans(const screen_vertex_t *verts, const int n, const sw_
 		surf = sw_get_face_surface(face_index, surf_mip, image, light_cache, face_light_stamp,
 			light_min_s, light_min_t, light_width, light_height);
 	}
-	if (surf != NULL)
-		sw_world_patch_surface(surf->pixels, surf->stride_shift);
-	else if (sw_world_ftb_mask_active && twist_pow2 && theight_pow2)
-		sw_world_patch_material(image->pixels, image->src8, image->width, mask_w, mask_h);
-	// The fused block kernel carries its light-cell cache and shade row across
-	// blocks; shade rows are keyed per (image, light), so reset the carry per
-	// face (light_cache content is constant within a face).
-	sw_world_blk_ctx.light_prev_idx = -1;
-	sw_world_blk_ctx.shade_row = NULL;
-
 	// Scan conversion of the convex polygon (verts are ordered around the perimeter).
 	int top = 0;
 	int bottom = 0;
@@ -2087,6 +2650,22 @@ static void draw_face_spans(const screen_vertex_t *verts, const int n, const sw_
 		if (scan_first > scan_last)
 			return;
 	}
+
+	if (surf != NULL)
+	{
+		sw_world_patch_surface(surf->pixels, surf->stride_shift);
+		draw_face_spans_surf(verts, n, v0, surf, surf_mip, texture_min_s, texture_min_t,
+			gradient_uz_x, gradient_uz_y, gradient_vz_x, gradient_vz_y, gradient_w_x, gradient_w_y,
+			scan_first, scan_last, top, bottom);
+		return;
+	}
+	if (sw_world_ftb_mask_active && twist_pow2 && theight_pow2)
+		sw_world_patch_material(image->pixels, image->src8, image->width, mask_w, mask_h);
+	// The fused block kernel carries its light-cell cache and shade row across
+	// blocks; shade rows are keyed per (image, light), so reset the carry per
+	// face (light_cache content is constant within a face).
+	sw_world_blk_ctx.light_prev_idx = -1;
+	sw_world_blk_ctx.shade_row = NULL;
 
 	const int face_ikey_step = sw_lrint(gradient_w_x * SW_DEPTH_SCALE);
 	const int light_max_s_fixed = ((light_width + 2) << 20) - 1;
@@ -2123,173 +2702,6 @@ static void draw_face_spans(const screen_vertex_t *verts, const int n, const sw_
 			right_ix = sw_lrint(right_x * 65536.0f);
 			right_istep = sw_lrint(right_slope * 65536.0f);
 		}
-	}
-	if (surf != NULL)
-	{
-		const float mip_scale = 1.0f / (float)(1 << surf_mip);
-		const float s_v0_uz = (v0->s_over_z - texture_min_s * v0->inverse_z) * mip_scale;
-		const float s_guz_x = (gradient_uz_x - texture_min_s * gradient_w_x) * mip_scale;
-		const float s_guz_y = (gradient_uz_y - texture_min_s * gradient_w_y) * mip_scale;
-		const float s_v0_vz = (v0->t_over_z - texture_min_t * v0->inverse_z) * mip_scale;
-		const float s_gvz_x = (gradient_vz_x - texture_min_t * gradient_w_x) * mip_scale;
-		const float s_gvz_y = (gradient_vz_y - texture_min_t * gradient_w_y) * mip_scale;
-		const float surf_max_u = (float)surf->surf_w - 0.002f;
-		const float surf_max_v = (float)surf->surf_h - 0.002f;
-		const int u_lshift = (32 - (int)surf->stride_shift) - 16;
-		while (y <= scan_last)
-		{
-			if (left_cur == bottom && right_cur == bottom && verts[bottom].y < (y + 0.5f) - 1.0f)
-				break;
-			int phase_last = scan_last;
-			if (left_cur != bottom)
-				phase_last = min(phase_last, sw_ceil_int(verts[left_cur].y - 0.5f) - 1);
-			if (right_cur != bottom)
-				phase_last = min(phase_last, sw_ceil_int(verts[right_cur].y - 0.5f) - 1);
-			if (phase_last < y)
-				phase_last = y;
-			for (; y <= phase_last; ++y)
-			{
-				++sw_stats.bench_world_spans;
-				int xa, xb;
-				if (edges_fixed)
-				{
-					const int min_ix = left_ix < right_ix ? left_ix : right_ix;
-					const int max_ix = left_ix > right_ix ? left_ix : right_ix;
-					xa = ClampI((min_ix + 0x7FFF) >> 16, 0, sw_width - 1);
-					xb = ClampI(((max_ix + 0x7FFF) >> 16) - 1, 0, sw_width - 1);
-					left_ix += left_istep;
-					right_ix += right_istep;
-				}
-				else
-				{
-					xa = ClampI(sw_ceil_int(min(left_x, right_x) - 0.5f), 0, sw_width - 1);
-					xb = ClampI(sw_ceil_int(max(left_x, right_x) - 0.5f) - 1, 0, sw_width - 1);
-				}
-				left_x += left_slope;
-				right_x += right_slope;
-				if (xa > xb)
-					continue;
-				// Fast per-row covermask reject before perspective setup/divide (static world FTB only).
-				uint32_t *const cw = sw_covermask[y];
-				if (sw_world_ftb_mask_active)
-				{
-					const int w0 = xa >> 5, w1 = xb >> 5;
-					qboolean row_covered = true;
-					for (int wi = w0; wi <= w1; ++wi)
-					{
-						uint32_t mask = 0xFFFFFFFFu;
-						if (wi == w0) mask &= ~sw_lowmask_tab[xa & 31];
-						if (wi == w1) mask &= sw_lowmask_tab[(xb & 31) + 1];
-						if ((cw[wi] & mask) != mask)
-						{
-							row_covered = false;
-							break;
-						}
-					}
-					if (row_covered)
-					{
-						const unsigned row_len = (unsigned)(xb - xa + 1);
-						sw_stats.bench_world_zreject += row_len;
-						sw_stats.bench_pixels_world += row_len;
-						sw_stats.bench_walked_world += row_len;
-						continue;
-					}
-				}
-				const float y_center = (float)y + 0.5f - v0->y;
-				const float x_center = (float)xa + 0.5f - v0->x;
-				float uz = s_v0_uz + s_guz_x * x_center + s_guz_y * y_center;
-				float vz = s_v0_vz + s_gvz_x * x_center + s_gvz_y * y_center;
-				float w = v0->inverse_z + gradient_w_x * x_center + gradient_w_y * y_center;
-				if (w <= 0.0f)
-					return;
-				float iz0 = 1.0f / w;
-				float su0 = sw_clampf(uz * iz0, 0.002f, surf_max_u);
-				float sv0 = sw_clampf(vz * iz0, 0.002f, surf_max_v);
-				uint16_t *const fb_row = sw_color + (size_t)y * sw_width;
-				uint32_t *const zb_row = sw_depth + (size_t)y * sw_width;
-				int x = xa;
-				int remaining = xb - xa + 1;
-				while (remaining > 0)
-				{
-					++sw_stats.bench_world_blocks;
-					const int block = remaining <= SW_WORLD_SPAN_STEP ? remaining : SW_WORLD_SPAN_STEP;
-					if (w <= 0.0f)
-						return;
-					const float fblock = (float)block;
-					const float w_end = w + gradient_w_x * fblock;
-					const float iz1 = 1.0f / max(w_end, 1e-20f);
-					const float uz_next = uz + s_guz_x * fblock;
-					const float vz_next = vz + s_gvz_x * fblock;
-					const float su1 = sw_clampf(uz_next * iz1, 0.002f, surf_max_u);
-					const float sv1 = sw_clampf(vz_next * iz1, 0.002f, surf_max_v);
-					const float inv_blk_scale = 65536.0f * SW_INV_WIDTH(block);
-					sw_world_surf_ctx = (sw_world_surf_ctx_t){
-						fb_row + x, zb_row + x, cw + (x >> 5), block, x & 31,
-						(uint32_t)sw_lrint(su0 * 65536.0f) << u_lshift,
-						(uint32_t)sw_lrint(sv0 * 65536.0f) << 8,
-						(int)((uint32_t)sw_lrint((su1 - su0) * inv_blk_scale) << u_lshift),
-						(int)((uint32_t)sw_lrint((sv1 - sv0) * inv_blk_scale) << 8),
-						sw_depth_key(w), face_ikey_step, 0
-					};
-					if (sw_world_ftb_mask_active)
-						sw_world_paint_surf_block_pmmx();
-					else
-						sw_world_paint_surf_zrun_pmmx();
-					const unsigned blk_writes = sw_world_surf_ctx.depth_writes;
-					sw_stats.depth_writes += blk_writes;
-					sw_stats.bench_world_zaccepted += blk_writes;
-					sw_stats.bench_world_zreject += (unsigned)block - blk_writes;
-					sw_stats.bench_pixels_world += (unsigned)block;
-					uz = uz_next;
-					vz = vz_next;
-					su0 = su1;
-					sv0 = sv1;
-					w = w_end;
-					x += block;
-					remaining -= block;
-				}
-				sw_stats.bench_walked_world += (unsigned)(xb - xa + 1);
-			}
-			if (y > scan_last)
-				break;
-			qboolean edge_changed = false;
-			if (left_cur != bottom && verts[left_cur].y <= (y + 0.5f))
-			{
-				do {
-					left_prev = left_cur;
-					left_cur = (left_cur + 1) % n;
-				} while (left_cur != bottom && verts[left_cur].y <= (y + 0.5f));
-				const screen_vertex_t *lp0 = &verts[left_prev], *lp1 = &verts[left_cur];
-				left_slope = (lp1->y > lp0->y) ? (lp1->x - lp0->x) / (lp1->y - lp0->y) : 0.0f;
-				left_x = lp0->x + (lp1->y > lp0->y ? ((y + 0.5f) - lp0->y) * left_slope : 0.0f);
-				edge_changed = true;
-			}
-			if (right_cur != bottom && verts[right_cur].y <= (y + 0.5f))
-			{
-				do {
-					right_prev = right_cur;
-					right_cur = (right_cur + n - 1) % n;
-				} while (right_cur != bottom && verts[right_cur].y <= (y + 0.5f));
-				const screen_vertex_t *rp0 = &verts[right_prev], *rp1 = &verts[right_cur];
-				right_slope = (rp1->y > rp0->y) ? (rp1->x - rp0->x) / (rp1->y - rp0->y) : 0.0f;
-				right_x = rp0->x + (rp1->y > rp0->y ? ((y + 0.5f) - rp0->y) * right_slope : 0.0f);
-				edge_changed = true;
-			}
-			if (edge_changed)
-			{
-				edges_fixed = fabsf(left_x) < 16000.0f && fabsf(left_slope) < 8192.0f &&
-					fabsf(right_x) < 16000.0f && fabsf(right_slope) < 8192.0f;
-				if (edges_fixed)
-				{
-					left_ix = sw_lrint(left_x * 65536.0f);
-					left_istep = sw_lrint(left_slope * 65536.0f);
-					right_ix = sw_lrint(right_x * 65536.0f);
-					right_istep = sw_lrint(right_slope * 65536.0f);
-				}
-			}
-		}
-		++sw_stats.triangles;
-		return;
 	}
 	while (y <= scan_last)
 	{
@@ -2932,22 +3344,91 @@ static void draw_face(const sw_bsp_t *bsp, const int face_index, const vec3_t or
 				return;
 		}
 	}
-	int animation_frames;
-	const sw_image_t *image = texture_animation(bsp, texinfo_index, entity_frame, &animation_frames);
+	int animation_frames = 1;
+	const sw_image_t *image;
+	if (LittleLong(texture->nexttexinfo) == -1)
+		image = bsp->texinfo_images[texinfo_index];
+	else
+		image = texture_animation(bsp, texinfo_index, entity_frame, &animation_frames);
 	if (image == NULL)
 		return;
-	const float quake_amount = (flags & SURF_QUAKE) ? quake_surface_amount() : 0.0f;
-	const float flowing_scroll = (flags & SURF_FLOWING) ?
-		-64.0f * (sw_refdef.time * 0.5f - floorf(sw_refdef.time * 0.5f)) : 0.0f;
+	const sw_face_packet_t *packet = bsp->packets != NULL ? &bsp->packets[face_index] : NULL;
+	const qboolean static_world_fast = packet != NULL && packet->verts != NULL &&
+		packet->num_verts == edge_count &&
+		origin[0] == 0.0f && origin[1] == 0.0f && origin[2] == 0.0f &&
+		(flags & (SURF_UNDULATE | SURF_QUAKE | SURF_WARP | SURF_FLOWING)) == 0;
+	const float quake_amount = static_world_fast ? 0.0f : ((flags & SURF_QUAKE) ? quake_surface_amount() : 0.0f);
+	const float flowing_scroll = static_world_fast ? 0.0f : ((flags & SURF_FLOWING) ?
+		-64.0f * (sw_refdef.time * 0.5f - floorf(sw_refdef.time * 0.5f)) : 0.0f);
 	sw_vertex_t view_vertices[SW_MAX_FACE_VERTS];
+	screen_vertex_t projected[SW_MAX_FACE_VERTS + 2];
+	int clipped_count = 0;
 	int light_width;
 	int light_height;
 	float minimum_s = FLT_MAX;
 	float minimum_t = FLT_MAX;
 	float maximum_s = -FLT_MAX;
 	float maximum_t = -FLT_MAX;
-	const sw_face_packet_t *packet = bsp->packets != NULL ? &bsp->packets[face_index] : NULL;
-	if (packet == NULL || packet->verts == NULL || packet->num_verts != edge_count)
+	if (static_world_fast)
+	{
+		const float vox = sw_refdef.vieworg[0];
+		const float voy = sw_refdef.vieworg[1];
+		const float voz = sw_refdef.vieworg[2];
+		const float frx = view_right[0], fry = view_right[1], frz = view_right[2];
+		const float fux = view_up[0], fuy = view_up[1], fuz = view_up[2];
+		const float ffx = view_forward[0], ffy = view_forward[1], ffz = view_forward[2];
+		int inside_count = 0;
+		const float *pv = packet->verts;
+		for (int i = 0; i < edge_count; ++i, pv += 5)
+		{
+			const float dx = pv[0] - vox;
+			const float dy = pv[1] - voy;
+			const float dz = pv[2] - voz;
+			const float vz = dx * ffx + dy * ffy + dz * ffz;
+			view_vertices[i].x = dx * frx + dy * fry + dz * frz;
+			view_vertices[i].y = dx * fux + dy * fuy + dz * fuz;
+			view_vertices[i].z = vz;
+			view_vertices[i].s = pv[3];
+			view_vertices[i].t = pv[4];
+			view_vertices[i].light_s = pv[3];
+			view_vertices[i].light_t = pv[4];
+			if (vz >= SW_NEAR_CLIP)
+				++inside_count;
+		}
+		if (inside_count == 0)
+			return;
+		minimum_s = packet->light_min_s;
+		minimum_t = packet->light_min_t;
+		light_width = packet->light_width;
+		light_height = packet->light_height;
+		const float cx = sw_refdef.x + sw_refdef.width * 0.5f;
+		const float cy = sw_refdef.y + sw_refdef.height * 0.5f;
+		if (inside_count == edge_count)
+		{
+			clipped_count = edge_count;
+			for (int i = 0; i < edge_count; ++i)
+			{
+				const float iz = 1.0f / view_vertices[i].z;
+				projected[i].x = cx + view_vertices[i].x * projection_x * iz;
+				projected[i].y = cy - view_vertices[i].y * projection_y * iz;
+				projected[i].inverse_z = iz;
+				projected[i].s_over_z = view_vertices[i].s * iz;
+				projected[i].t_over_z = view_vertices[i].t * iz;
+				projected[i].light_s_over_z = projected[i].s_over_z;
+				projected[i].light_t_over_z = projected[i].t_over_z;
+			}
+		}
+		else
+		{
+			sw_vertex_t clipped[SW_MAX_FACE_VERTS + 2];
+			clipped_count = clip_near(view_vertices, edge_count, clipped);
+			if (clipped_count < 3)
+				return;
+			for (int i = 0; i < clipped_count; ++i)
+				projected[i] = project(clipped[i]);
+		}
+	}
+	else if (packet == NULL || packet->verts == NULL || packet->num_verts != edge_count)
 	{
 	for (int i = 0; i < edge_count; ++i)
 	{
@@ -3054,29 +3535,29 @@ static void draw_face(const sw_bsp_t *bsp, const int face_index, const vec3_t or
 		light_width = packet->light_width;
 		light_height = packet->light_height;
 	}
-	sw_vertex_t clipped[SW_MAX_FACE_VERTS + 2];
-	const int clipped_count = clip_near(view_vertices, edge_count, clipped);
-	if (clipped_count < 3)
-		return;
+	if (!static_world_fast)
+	{
+		sw_vertex_t clipped[SW_MAX_FACE_VERTS + 2];
+		clipped_count = clip_near(view_vertices, edge_count, clipped);
+		if (clipped_count < 3)
+			return;
+		for (int i = 0; i < clipped_count; ++i)
+			projected[i] = project(clipped[i]);
+	}
 	float alpha = 1.0f;
 	if (flags & SURF_TRANS33)
 		alpha = 0.33f;
 	else if (flags & SURF_TRANS66)
 		alpha = 0.66f;
 	const dface_t *lighting_face = (flags & SURF_FULLBRIGHT) ? NULL : face;
-	static cvar_t *sw_spans;
-	if (sw_spans == NULL)
-		sw_spans = sw_ri.Cvar_Get("r_swspans", "1", 0);
-	screen_vertex_t projected[SW_MAX_FACE_VERTS + 2];
-	for (int i = 0; i < clipped_count; ++i)
-		projected[i] = project(clipped[i]);
-	sw_tag_report_face(projected, clipped_count, image, face_index, flags);
+	if (sw_dbg_tag_x >= 0 && sw_dbg_tag_y >= 0)
+		sw_tag_report_face(projected, clipped_count, image, face_index, flags);
 	const qboolean tag_this_face = (face_index == sw_dbg_tag_face);
-	if (sw_spans != NULL && sw_spans->value != 0.0f && !sw_dbg_nospan &&
+	if (sw_spans_enabled_frame &&
 		light_width <= SW_LIGHT_CACHE_MAX && light_height <= SW_LIGHT_CACHE_MAX)
 		draw_face_spans(projected, clipped_count, image, bsp, lighting_face, minimum_s,
 			minimum_t, light_width, light_height, alpha, face_index,
-			(flags & SURF_ALPHA_TEXTURE) != 0);
+			(flags & SURF_ALPHA_TEXTURE) != 0, static_world_fast);
 	else
 	{
 		sw_tag_face_paint_count = 0;
