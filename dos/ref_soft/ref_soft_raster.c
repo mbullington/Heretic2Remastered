@@ -4616,6 +4616,534 @@ static void draw_sprite_poly(const entity_t *entity, const vec3_t points[],
 		++sw_stats.line_sprites;
 }
 
+typedef struct sw_spr_ctx_s {
+	uint16_t *dst;        /*  0 */
+	const uint32_t *zbr;  /*  4 */
+	const void *trow;     /*  8 */
+	const uint32_t *tab;  /* 12 */
+	uint32_t key;         /* 16 */
+	int count;            /* 20 */
+	int iu;               /* 24 */
+	int du;               /* 28 */
+} sw_spr_ctx_t;
+
+typedef char sw_spr_ctx_size_check[sizeof(sw_spr_ctx_t) == 32 ? 1 : -1];
+sw_spr_ctx_t sw_spr_ctx;
+uint32_t sw_spr_add_lut[128]; // [0..31]=R, [32..95]=G, [96..127]=B in 0x07E0F81F layout
+static uint32_t sw_spr_add_m8_tab[256];
+extern void sw_spr_add_m8_pmmx(void);
+extern void sw_spr_add_565_pmmx(void);
+
+__asm__(
+	".intel_syntax noprefix\n"
+	".p2align 4\n"
+	".globl _sw_spr_add_m8_pmmx\n"
+	"_sw_spr_add_m8_pmmx:\n"
+	"push ebp\n"
+	"push ebx\n"
+	"push esi\n"
+	"push edi\n"
+	"mov edi, DWORD PTR [_sw_spr_ctx+0]\n"
+	"mov esi, DWORD PTR [_sw_spr_ctx+4]\n"
+	"mov ebp, DWORD PTR [_sw_spr_ctx+16]\n"
+	"mov ebx, DWORD PTR [_sw_spr_ctx+24]\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"ja sw_sam8_rej_enter\n"
+	"sw_sam8_px1:\n"
+	"mov edx, ebx\n"
+	"sar edx, 16\n"
+	"mov eax, DWORD PTR [_sw_spr_ctx+8]\n"
+	"movzx edx, BYTE PTR [eax+edx]\n"
+	"mov ecx, DWORD PTR [_sw_spr_ctx+12]\n"
+	"mov ecx, DWORD PTR [ecx+edx*4]\n"
+	"test ecx, ecx\n"
+	"jz sw_sam8_step1\n"
+	"movzx eax, WORD PTR [edi]\n"
+	"mov edx, eax\n"
+	"shl edx, 16\n"
+	"or eax, edx\n"
+	"and eax, 0x07e0f81f\n"
+	"add eax, ecx\n"
+	"mov edx, eax\n"
+	"and edx, 0x08010020\n"
+	"jz sw_sam8_nosat\n"
+	"mov ecx, edx\n"
+	"shr ecx, 5\n"
+	"sub edx, ecx\n"
+	"shr ecx, 1\n"
+	"or edx, ecx\n"
+	"or eax, edx\n"
+	"and eax, 0x07e0f81f\n"
+	"sw_sam8_nosat:\n"
+	"mov edx, eax\n"
+	"shr edx, 16\n"
+	"or eax, edx\n"
+	"mov WORD PTR [edi], ax\n"
+	"sw_sam8_step1:\n"
+	"add ebx, DWORD PTR [_sw_spr_ctx+28]\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec DWORD PTR [_sw_spr_ctx+20]\n"
+	"jz sw_sam8_done\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"jbe sw_sam8_px1\n"
+	"sw_sam8_rej_enter:\n"
+	"mov ecx, DWORD PTR [_sw_spr_ctx+20]\n"
+	"mov eax, DWORD PTR [_sw_spr_ctx+28]\n"
+	"mov edx, eax\n"
+	"shl edx, 2\n"
+	"sw_sam8_rej4:\n"
+	"cmp ecx, 4\n"
+	"jl sw_sam8_rej1\n"
+	"cmp DWORD PTR [esi+0], ebp\n"
+	"jbe sw_sam8_to_px1\n"
+	"cmp DWORD PTR [esi+4], ebp\n"
+	"jbe sw_sam8_to_px1_1\n"
+	"cmp DWORD PTR [esi+8], ebp\n"
+	"jbe sw_sam8_to_px1_2\n"
+	"cmp DWORD PTR [esi+12], ebp\n"
+	"jbe sw_sam8_to_px1_3\n"
+	"add ebx, edx\n"
+	"add edi, 8\n"
+	"add esi, 16\n"
+	"sub ecx, 4\n"
+	"jnz sw_sam8_rej4\n"
+	"jmp sw_sam8_done\n"
+	"sw_sam8_to_px1_3:\n"
+	"lea ebx, DWORD PTR [ebx+eax*2]\n"
+	"add ebx, eax\n"
+	"add edi, 6\n"
+	"add esi, 12\n"
+	"sub ecx, 3\n"
+	"mov DWORD PTR [_sw_spr_ctx+20], ecx\n"
+	"jmp sw_sam8_px1\n"
+	"sw_sam8_to_px1_2:\n"
+	"lea ebx, DWORD PTR [ebx+eax*2]\n"
+	"add edi, 4\n"
+	"add esi, 8\n"
+	"sub ecx, 2\n"
+	"mov DWORD PTR [_sw_spr_ctx+20], ecx\n"
+	"jmp sw_sam8_px1\n"
+	"sw_sam8_to_px1_1:\n"
+	"add ebx, eax\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec ecx\n"
+	"sw_sam8_to_px1:\n"
+	"mov DWORD PTR [_sw_spr_ctx+20], ecx\n"
+	"jmp sw_sam8_px1\n"
+	"sw_sam8_rej1:\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"jbe sw_sam8_to_px1\n"
+	"add ebx, eax\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec ecx\n"
+	"jnz sw_sam8_rej1\n"
+	"sw_sam8_done:\n"
+	"pop edi\n"
+	"pop esi\n"
+	"pop ebx\n"
+	"pop ebp\n"
+	"ret\n"
+	"\n"
+	".p2align 4\n"
+	".globl _sw_spr_add_565_pmmx\n"
+	"_sw_spr_add_565_pmmx:\n"
+	"push ebp\n"
+	"push ebx\n"
+	"push esi\n"
+	"push edi\n"
+	"mov edi, DWORD PTR [_sw_spr_ctx+0]\n"
+	"mov esi, DWORD PTR [_sw_spr_ctx+4]\n"
+	"mov ebp, DWORD PTR [_sw_spr_ctx+16]\n"
+	"mov ebx, DWORD PTR [_sw_spr_ctx+24]\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"ja sw_sa565_rej_enter\n"
+	"sw_sa565_px1:\n"
+	"mov edx, ebx\n"
+	"sar edx, 16\n"
+	"mov eax, DWORD PTR [_sw_spr_ctx+8]\n"
+	"movzx edx, WORD PTR [eax+edx*2]\n"
+	"test edx, edx\n"
+	"jz sw_sa565_step1\n"
+	"mov eax, edx\n"
+	"shr eax, 11\n"
+	"mov ecx, DWORD PTR [_sw_spr_add_lut+eax*4]\n"
+	"mov eax, edx\n"
+	"shr eax, 5\n"
+	"and eax, 63\n"
+	"or ecx, DWORD PTR [_sw_spr_add_lut+128+eax*4]\n"
+	"and edx, 31\n"
+	"or ecx, DWORD PTR [_sw_spr_add_lut+384+edx*4]\n"
+	"test ecx, ecx\n"
+	"jz sw_sa565_step1\n"
+	"movzx eax, WORD PTR [edi]\n"
+	"mov edx, eax\n"
+	"shl edx, 16\n"
+	"or eax, edx\n"
+	"and eax, 0x07e0f81f\n"
+	"add eax, ecx\n"
+	"mov edx, eax\n"
+	"and edx, 0x08010020\n"
+	"jz sw_sa565_nosat\n"
+	"mov ecx, edx\n"
+	"shr ecx, 5\n"
+	"sub edx, ecx\n"
+	"shr ecx, 1\n"
+	"or edx, ecx\n"
+	"or eax, edx\n"
+	"and eax, 0x07e0f81f\n"
+	"sw_sa565_nosat:\n"
+	"mov edx, eax\n"
+	"shr edx, 16\n"
+	"or eax, edx\n"
+	"mov WORD PTR [edi], ax\n"
+	"sw_sa565_step1:\n"
+	"add ebx, DWORD PTR [_sw_spr_ctx+28]\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec DWORD PTR [_sw_spr_ctx+20]\n"
+	"jz sw_sa565_done\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"jbe sw_sa565_px1\n"
+	"sw_sa565_rej_enter:\n"
+	"mov ecx, DWORD PTR [_sw_spr_ctx+20]\n"
+	"mov eax, DWORD PTR [_sw_spr_ctx+28]\n"
+	"mov edx, eax\n"
+	"shl edx, 2\n"
+	"sw_sa565_rej4:\n"
+	"cmp ecx, 4\n"
+	"jl sw_sa565_rej1\n"
+	"cmp DWORD PTR [esi+0], ebp\n"
+	"jbe sw_sa565_to_px1\n"
+	"cmp DWORD PTR [esi+4], ebp\n"
+	"jbe sw_sa565_to_px1_1\n"
+	"cmp DWORD PTR [esi+8], ebp\n"
+	"jbe sw_sa565_to_px1_2\n"
+	"cmp DWORD PTR [esi+12], ebp\n"
+	"jbe sw_sa565_to_px1_3\n"
+	"add ebx, edx\n"
+	"add edi, 8\n"
+	"add esi, 16\n"
+	"sub ecx, 4\n"
+	"jnz sw_sa565_rej4\n"
+	"jmp sw_sa565_done\n"
+	"sw_sa565_to_px1_3:\n"
+	"lea ebx, DWORD PTR [ebx+eax*2]\n"
+	"add ebx, eax\n"
+	"add edi, 6\n"
+	"add esi, 12\n"
+	"sub ecx, 3\n"
+	"mov DWORD PTR [_sw_spr_ctx+20], ecx\n"
+	"jmp sw_sa565_px1\n"
+	"sw_sa565_to_px1_2:\n"
+	"lea ebx, DWORD PTR [ebx+eax*2]\n"
+	"add edi, 4\n"
+	"add esi, 8\n"
+	"sub ecx, 2\n"
+	"mov DWORD PTR [_sw_spr_ctx+20], ecx\n"
+	"jmp sw_sa565_px1\n"
+	"sw_sa565_to_px1_1:\n"
+	"add ebx, eax\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec ecx\n"
+	"sw_sa565_to_px1:\n"
+	"mov DWORD PTR [_sw_spr_ctx+20], ecx\n"
+	"jmp sw_sa565_px1\n"
+	"sw_sa565_rej1:\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"jbe sw_sa565_to_px1\n"
+	"add ebx, eax\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec ecx\n"
+	"jnz sw_sa565_rej1\n"
+	"sw_sa565_done:\n"
+	"pop edi\n"
+	"pop esi\n"
+	"pop ebx\n"
+	"pop ebp\n"
+	"ret\n"
+	".att_syntax prefix\n");
+
+static void draw_billboard_rect(const entity_t *entity, const sw_image_t *image,
+	const float minx, const float maxx, const float miny, const float maxy,
+	const float inv_z, const float u_tl, const float v_tl, const float u_br, const float v_br)
+{
+	float color[4];
+	const qboolean additive = sprite_blend(entity, color);
+	const int xa = ClampI(sw_ceil_int(minx - 0.5f), 0, sw_width - 1);
+	const int xb = ClampI(sw_ceil_int(maxx - 0.5f) - 1, 0, sw_width - 1);
+	const int ya = ClampI(sw_ceil_int(miny - 0.5f), 0, sw_height - 1);
+	const int yb = ClampI(sw_ceil_int(maxy - 0.5f) - 1, 0, sw_height - 1);
+	if (xa > xb || ya > yb)
+		return;
+	if (!sw_flexlut_ready)
+		sw_flex_lut_init();
+	const unsigned sa = (unsigned)ClampI(sw_lrint(color[3] * 255.0f), 0, 255);
+	if (sa == 0)
+		return;
+	const uint32_t dkey = sw_depth_key(inv_z);
+	const qboolean depth_write = !additive && entity->color.a == 255;
+	const float qw = maxx - minx;
+	const float qh = maxy - miny;
+	const float du_dx = (u_br - u_tl) / qw;
+	const float dv_dy = (v_br - v_tl) / qh;
+	const int du = sw_lrint(du_dx * 65536.0f);
+	const int dv = sw_lrint(dv_dy * 65536.0f);
+	const int iu0 = sw_lrint((u_tl + ((float)xa + 0.5f - minx) * du_dx) * 65536.0f);
+	int iv = sw_lrint((v_tl + ((float)ya + 0.5f - miny) * dv_dy) * 65536.0f);
+	const int iw = image->width;
+	const int ih = image->height;
+	const int span_w = xb - xa + 1;
+	const int rows = yb - ya + 1;
+	const int area = span_w * rows;
+	const int iu_last = iu0 + (span_w - 1) * du;
+	const qboolean u_in = iu0 >= 0 && (iu0 >> 16) < iw && iu_last >= 0 && (iu_last >> 16) < iw;
+
+	const int cr = ClampI(sw_lrint(color[0] * 256.0f), 0, 512);
+	const int cg = ClampI(sw_lrint(color[1] * 256.0f), 0, 512);
+	const int cb = ClampI(sw_lrint(color[2] * 256.0f), 0, 512);
+	const byte *const rlut = sw_flex5lut[cr];
+	const byte *const glut = sw_flex6lut[cg];
+	const byte *const blut = sw_flex5lut[cb];
+	const uint16_t *const rhi = sw_flex5r_hi[cr];
+	const uint16_t *const gmid = sw_flex6g_mid[cg];
+
+	sw_stats.bench_flex_spans += (unsigned)rows;
+	sw_stats.bench_flex_blocks += (unsigned)rows;
+	sw_stats.bench_pixels_flex += (unsigned)area;
+
+	if (additive)
+	{
+		if (u_in && image->src8 != NULL && area >= 128)
+		{
+			const uint16_t *const pal = image->pal565;
+			if (sa == 255u)
+			{
+				for (int i = 0; i < 256; ++i)
+				{
+					const uint16_t t = pal[i];
+					if (t == 0) { sw_spr_add_m8_tab[i] = 0; continue; }
+					sw_spr_add_m8_tab[i] =
+						((uint32_t)glut[(t >> 5) & 63u] << 21) |
+						((uint32_t)rlut[(t >> 11) & 31u] << 11) |
+						(uint32_t)blut[t & 31u];
+				}
+			}
+			else
+			{
+				for (int i = 0; i < 256; ++i)
+				{
+					const uint16_t t = pal[i];
+					if (t == 0) { sw_spr_add_m8_tab[i] = 0; continue; }
+					const uint32_t r5 = ((unsigned)rlut[(t >> 11) & 31u] * sa * 0x8081u) >> 23;
+					const uint32_t g6 = ((unsigned)glut[(t >> 5) & 63u] * sa * 0x8081u) >> 23;
+					const uint32_t b5 = ((unsigned)blut[t & 31u] * sa * 0x8081u) >> 23;
+					sw_spr_add_m8_tab[i] = (g6 << 21) | (r5 << 11) | b5;
+				}
+			}
+			const byte *const src8 = image->src8;
+			sw_spr_ctx.tab = sw_spr_add_m8_tab;
+			sw_spr_ctx.key = dkey;
+			sw_spr_ctx.du = du;
+			uint16_t *fb_row = sw_color + (size_t)ya * (size_t)sw_width + (size_t)xa;
+			uint32_t *zb_row = sw_depth + (size_t)ya * (size_t)sw_width + (size_t)xa;
+			for (int y = ya; y <= yb; ++y, iv += dv, fb_row += sw_width, zb_row += sw_width)
+			{
+				const int ty = ClampI(iv >> 16, 0, ih - 1);
+				sw_spr_ctx.dst = fb_row;
+				sw_spr_ctx.zbr = zb_row;
+				sw_spr_ctx.trow = src8 + ty * iw;
+				sw_spr_ctx.count = span_w;
+				sw_spr_ctx.iu = iu0;
+				sw_spr_add_m8_pmmx();
+			}
+		}
+		else
+		{
+			if (sa == 255u)
+			{
+				for (int c = 0; c < 32; ++c)
+				{
+					sw_spr_add_lut[c] = (uint32_t)rlut[c] << 11;
+					sw_spr_add_lut[96 + c] = (uint32_t)blut[c];
+				}
+				for (int c = 0; c < 64; ++c)
+					sw_spr_add_lut[32 + c] = (uint32_t)glut[c] << 21;
+			}
+			else
+			{
+				for (int c = 0; c < 32; ++c)
+				{
+					sw_spr_add_lut[c] = (((unsigned)rlut[c] * sa * 0x8081u) >> 23) << 11;
+					sw_spr_add_lut[96 + c] = ((unsigned)blut[c] * sa * 0x8081u) >> 23;
+				}
+				for (int c = 0; c < 64; ++c)
+					sw_spr_add_lut[32 + c] = (((unsigned)glut[c] * sa * 0x8081u) >> 23) << 21;
+			}
+			const uint16_t *const tex = image->pixels;
+			if (u_in)
+			{
+				sw_spr_ctx.key = dkey;
+				sw_spr_ctx.du = du;
+				uint16_t *fb_row = sw_color + (size_t)ya * (size_t)sw_width + (size_t)xa;
+				uint32_t *zb_row = sw_depth + (size_t)ya * (size_t)sw_width + (size_t)xa;
+				for (int y = ya; y <= yb; ++y, iv += dv, fb_row += sw_width, zb_row += sw_width)
+				{
+					const int ty = ClampI(iv >> 16, 0, ih - 1);
+					sw_spr_ctx.dst = fb_row;
+					sw_spr_ctx.zbr = zb_row;
+					sw_spr_ctx.trow = tex + ty * iw;
+					sw_spr_ctx.count = span_w;
+					sw_spr_ctx.iu = iu0;
+					sw_spr_add_565_pmmx();
+				}
+			}
+			else
+			{
+				for (int y = ya; y <= yb; ++y, iv += dv)
+				{
+					const int ty = ClampI(iv >> 16, 0, ih - 1);
+					const uint16_t *const trow = tex + ty * iw;
+					uint16_t *const fb_row = sw_color + (size_t)y * (size_t)sw_width;
+					uint32_t *const zb_row = sw_depth + (size_t)y * (size_t)sw_width;
+					int iu = iu0;
+					for (int x = xa; x <= xb; ++x, iu += du)
+					{
+						if (dkey < zb_row[x])
+							continue;
+						const uint16_t texel = trow[ClampI(iu >> 16, 0, iw - 1)];
+						if (texel == 0)
+							continue;
+						const uint32_t add = sw_spr_add_lut[(texel >> 11) & 31u] |
+							sw_spr_add_lut[32 + ((texel >> 5) & 63u)] |
+							sw_spr_add_lut[96 + (texel & 31u)];
+						if (add == 0)
+							continue;
+						const uint32_t d = fb_row[x];
+						uint32_t s = ((d | (d << 16)) & 0x07E0F81Fu) + add;
+						const uint32_t c = s & 0x08010020u;
+						if (c != 0)
+							s = (s | ((c - (c >> 5)) | (c >> 6))) & 0x07E0F81Fu;
+						fb_row[x] = (uint16_t)(s | (s >> 16));
+					}
+				}
+			}
+		}
+	}
+	else if (sa == 255u)
+	{
+		const uint16_t *const tex = image->pixels;
+		const int du4 = du << 2;
+		unsigned writes = 0;
+		for (int y = ya; y <= yb; ++y, iv += dv)
+		{
+			const int ty = ClampI(iv >> 16, 0, ih - 1);
+			const uint16_t *const trow = tex + ty * iw;
+			uint16_t *const fb_row = sw_color + (size_t)y * (size_t)sw_width;
+			uint32_t *const zb_row = sw_depth + (size_t)y * (size_t)sw_width;
+			int iu = iu0;
+			int x = xa;
+			while (x <= xb)
+			{
+				if (dkey < zb_row[x])
+				{
+					while (x + 4 <= xb && dkey < zb_row[x] && dkey < zb_row[x + 1] &&
+						dkey < zb_row[x + 2] && dkey < zb_row[x + 3])
+					{
+						x += 4;
+						iu += du4;
+					}
+					if (x <= xb && dkey < zb_row[x])
+					{
+						++x; iu += du;
+						continue;
+					}
+					if (x > xb)
+						break;
+				}
+				const uint16_t texel = u_in ? trow[iu >> 16] : trow[ClampI(iu >> 16, 0, iw - 1)];
+				if (texel != 0)
+				{
+					fb_row[x] = (uint16_t)(rhi[(texel >> 11) & 31u] |
+						gmid[(texel >> 5) & 63u] | blut[texel & 31u]);
+					if (depth_write)
+					{
+						zb_row[x] = dkey;
+						++writes;
+					}
+				}
+				++x; iu += du;
+			}
+		}
+		sw_stats.depth_writes += writes;
+	}
+	else
+	{
+		const unsigned dw = 255u - sa;
+		uint16_t sr_t[32], sg_t[64], sb_t[32];
+		uint16_t dr_t[32], dg_t[64], db_t[32];
+		for (int c = 0; c < 32; ++c)
+		{
+			sr_t[c] = (uint16_t)((unsigned)rlut[c] * sa + 1u);
+			sb_t[c] = (uint16_t)((unsigned)blut[c] * sa + 1u);
+			dr_t[c] = (uint16_t)((unsigned)c * dw);
+			db_t[c] = (uint16_t)((unsigned)c * dw);
+		}
+		for (int c = 0; c < 64; ++c)
+		{
+			sg_t[c] = (uint16_t)((unsigned)glut[c] * sa + 1u);
+			dg_t[c] = (uint16_t)((unsigned)c * dw);
+		}
+		const uint16_t *const tex = image->pixels;
+		const int du4 = du << 2;
+		for (int y = ya; y <= yb; ++y, iv += dv)
+		{
+			const int ty = ClampI(iv >> 16, 0, ih - 1);
+			const uint16_t *const trow = tex + ty * iw;
+			uint16_t *const fb_row = sw_color + (size_t)y * (size_t)sw_width;
+			uint32_t *const zb_row = sw_depth + (size_t)y * (size_t)sw_width;
+			int iu = iu0;
+			int x = xa;
+			while (x <= xb)
+			{
+				if (dkey < zb_row[x])
+				{
+					while (x + 4 <= xb && dkey < zb_row[x] && dkey < zb_row[x + 1] &&
+						dkey < zb_row[x + 2] && dkey < zb_row[x + 3])
+					{
+						x += 4;
+						iu += du4;
+					}
+					if (x <= xb && dkey < zb_row[x])
+					{
+						++x; iu += du;
+						continue;
+					}
+					if (x > xb)
+						break;
+				}
+				const uint16_t texel = u_in ? trow[iu >> 16] : trow[ClampI(iu >> 16, 0, iw - 1)];
+				if (texel != 0)
+				{
+					const uint16_t dst = fb_row[x];
+					const unsigned ra = (unsigned)sr_t[(texel >> 11) & 31u] + (unsigned)dr_t[(dst >> 11) & 31u];
+					const unsigned ga = (unsigned)sg_t[(texel >> 5) & 63u] + (unsigned)dg_t[(dst >> 5) & 63u];
+					const unsigned ba = (unsigned)sb_t[texel & 31u] + (unsigned)db_t[dst & 31u];
+					const unsigned r = (ra + (ra >> 8)) >> 8;
+					const unsigned g = (ga + (ga >> 8)) >> 8;
+					const unsigned b = (ba + (ba >> 8)) >> 8;
+					fb_row[x] = (uint16_t)((r << 11) | (g << 5) | b);
+				}
+				++x; iu += du;
+			}
+		}
+	}
+}
+
 static void draw_sprite_entity(const entity_t *entity, const sw_model_t *model)
 {
 	if (model->num_frames == 0 || model->sprite_frames == NULL)
@@ -4625,12 +5153,44 @@ static void draw_sprite_entity(const entity_t *entity, const sw_model_t *model)
 	if (frame->image == NULL)
 		return;
 	const float scale = entity->scale > 0.0f ? entity->scale : 1.0f;
-	vec3_t up, right;
-	sprite_basis(entity, up, right);
 	const float xl = (float)-frame->origin_x * scale;
 	const float xr = (float)(frame->width - frame->origin_x) * scale;
 	const float yt = (float)-frame->origin_y * scale;
 	const float yb = (float)(frame->height - frame->origin_y) * scale;
+	if (!(entity->flags & RF_FIXED) && !(entity->flags & RF_NODEPTHTEST) &&
+		frame->image->pixels != NULL && sw_dbg_tag_x < 0)
+	{
+		const vec3_t delta = {
+			entity->origin[0] - sw_refdef.vieworg[0],
+			entity->origin[1] - sw_refdef.vieworg[1],
+			entity->origin[2] - sw_refdef.vieworg[2]
+		};
+		const float vz = dot3(delta, view_forward);
+		if (vz < SW_NEAR_CLIP)
+			return;
+		const float vx = dot3(delta, view_right);
+		const float vy = dot3(delta, view_up);
+		const float inv_z = 1.0f / vz;
+		const float px_z = projection_x * inv_z;
+		const float py_z = projection_y * inv_z;
+		const float cx = sw_refdef.x + sw_refdef.width * 0.5f + vx * px_z;
+		const float cy = sw_refdef.y + sw_refdef.height * 0.5f - vy * py_z;
+		const float minx = cx + xl * px_z;
+		const float maxx = cx + xr * px_z;
+		const float miny = cy - yb * py_z;
+		const float maxy = cy - yt * py_z;
+		if (maxx < 0.0f || minx >= (float)sw_width || maxy < 0.0f || miny >= (float)sw_height)
+			return;
+		if (maxx - minx >= 0.5f && maxy - miny >= 0.5f)
+		{
+			draw_billboard_rect(entity, frame->image, minx, maxx, miny, maxy, inv_z,
+				0.0f, (float)frame->image->height, (float)frame->image->width, 0.0f);
+			++sw_stats.sprite_entities;
+			return;
+		}
+	}
+	vec3_t up, right;
+	sprite_basis(entity, up, right);
 	vec3_t points[4];
 	const float xoff[4] = { xl, xl, xr, xr };
 	const float yoff[4] = { yt, yb, yb, yt };
@@ -4702,94 +5262,11 @@ static void draw_dynamic_sprite(const entity_t *entity, const sw_model_t *model)
 			}
 			if (rect && tl >= 0 && br >= 0)
 			{
-				float color[4];
-				const qboolean additive = sprite_blend(entity, color);
-				const int xa = ClampI(sw_ceil_int(minx - 0.5f), 0, sw_width - 1);
-				const int xb = ClampI(sw_ceil_int(maxx - 0.5f) - 1, 0, sw_width - 1);
-				const int ya = ClampI(sw_ceil_int(miny - 0.5f), 0, sw_height - 1);
-				const int yb = ClampI(sw_ceil_int(maxy - 0.5f) - 1, 0, sw_height - 1);
-				if (xa > xb || ya > yb)
-					return;
-				const uint32_t dkey = sw_depth_key(inv_z);
-				const qboolean depth_write = !additive && entity->color.a == 255;
-				const float u_tl = entity->verts[tl].s * (float)image->width;
-				const float v_tl = entity->verts[tl].t * (float)image->height;
-				const float u_br = entity->verts[br].s * (float)image->width;
-				const float v_br = entity->verts[br].t * (float)image->height;
-				const float du_dx = (u_br - u_tl) / qw;
-				const float dv_dy = (v_br - v_tl) / qh;
-				const int du = sw_lrint(du_dx * 65536.0f);
-				const int dv = sw_lrint(dv_dy * 65536.0f);
-				const int iu0 = sw_lrint((u_tl + ((float)xa + 0.5f - minx) * du_dx) * 65536.0f);
-				int iv = sw_lrint((v_tl + ((float)ya + 0.5f - miny) * dv_dy) * 65536.0f);
-				const int iw = image->width;
-				const int ih = image->height;
-				const uint16_t *const tex = image->pixels;
-				if (!sw_flexlut_ready)
-					sw_flex_lut_init();
-				const int cr = ClampI(sw_lrint(color[0] * 256.0f), 0, 512);
-				const int cg = ClampI(sw_lrint(color[1] * 256.0f), 0, 512);
-				const int cb = ClampI(sw_lrint(color[2] * 256.0f), 0, 512);
-				const byte *const rlut = sw_flex5lut[cr];
-				const byte *const glut = sw_flex6lut[cg];
-				const byte *const blut = sw_flex5lut[cb];
-				const unsigned sa = (unsigned)ClampI(sw_lrint(color[3] * 255.0f), 0, 255);
-				if (sa == 0)
-					return;
-				const unsigned dw = 255u - sa;
-				for (int y = ya; y <= yb; ++y, iv += dv)
-				{
-					const int ty = ClampI(iv >> 16, 0, ih - 1);
-					const uint16_t *const trow = tex + ty * iw;
-					uint16_t *const fb_row = sw_color + (size_t)y * sw_width;
-					uint32_t *const zb_row = sw_depth + (size_t)y * sw_width;
-					int iu = iu0;
-					++sw_stats.bench_flex_spans;
-					++sw_stats.bench_flex_blocks;
-					for (int x = xa; x <= xb; ++x, iu += du)
-					{
-						++sw_stats.bench_pixels_flex;
-						if (dkey < zb_row[x])
-							continue;
-						const uint16_t texel = trow[ClampI(iu >> 16, 0, iw - 1)];
-						if (texel == 0)
-							continue;
-						const unsigned mr = rlut[(texel >> 11) & 31u];
-						const unsigned mg = glut[(texel >> 5) & 63u];
-						const unsigned mb = blut[texel & 31u];
-						if (additive)
-						{
-							const uint16_t dst = fb_row[x];
-							const unsigned dr = (dst >> 11) & 31u;
-							const unsigned dg = (dst >> 5) & 63u;
-							const unsigned db = dst & 31u;
-							const unsigned r = min(31u, dr + ((mr * sa * 0x8081u) >> 23));
-							const unsigned g = min(63u, dg + ((mg * sa * 0x8081u) >> 23));
-							const unsigned b = min(31u, db + ((mb * sa * 0x8081u) >> 23));
-							fb_row[x] = (uint16_t)((r << 11) | (g << 5) | b);
-						}
-						else if (sa == 255u)
-						{
-							fb_row[x] = (uint16_t)((mr << 11) | (mg << 5) | mb);
-							if (depth_write)
-							{
-								zb_row[x] = dkey;
-								++sw_stats.depth_writes;
-							}
-						}
-						else
-						{
-							const uint16_t dst = fb_row[x];
-							const unsigned dr = (dst >> 11) & 31u;
-							const unsigned dg = (dst >> 5) & 63u;
-							const unsigned db = dst & 31u;
-							const unsigned r = ((mr * sa + dr * dw) * 0x8081u) >> 23;
-							const unsigned g = ((mg * sa + dg * dw) * 0x8081u) >> 23;
-							const unsigned b = ((mb * sa + db * dw) * 0x8081u) >> 23;
-							fb_row[x] = (uint16_t)((r << 11) | (g << 5) | b);
-						}
-					}
-				}
+				draw_billboard_rect(entity, image, minx, maxx, miny, maxy, inv_z,
+					entity->verts[tl].s * (float)image->width,
+					entity->verts[tl].t * (float)image->height,
+					entity->verts[br].s * (float)image->width,
+					entity->verts[br].t * (float)image->height);
 				++sw_stats.sprite_entities;
 				++sw_stats.dynamic_sprites;
 				return;
@@ -5557,6 +6034,45 @@ static void span_raster_flex_triangle(const flex_screen_vertex_t a, const flex_s
 		const int ih = image->height;
 		const uint16_t *const tex = image->pixels;
 		const qboolean flat_z = fabsf(gw_x) < 1e-7f;
+		uint16_t sr_t[32], sg_t[64], sb_t[32], dr_t[32], dg_t[64], db_t[32];
+		if (additive)
+		{
+			if (salpha == 255u)
+			{
+				for (int ci = 0; ci < 32; ++ci)
+				{
+					sw_spr_add_lut[ci] = (uint32_t)rlut[ci] << 11;
+					sw_spr_add_lut[96 + ci] = (uint32_t)blut[ci];
+				}
+				for (int ci = 0; ci < 64; ++ci)
+					sw_spr_add_lut[32 + ci] = (uint32_t)glut[ci] << 21;
+			}
+			else
+			{
+				for (int ci = 0; ci < 32; ++ci)
+				{
+					sw_spr_add_lut[ci] = (((unsigned)rlut[ci] * salpha * 0x8081u) >> 23) << 11;
+					sw_spr_add_lut[96 + ci] = ((unsigned)blut[ci] * salpha * 0x8081u) >> 23;
+				}
+				for (int ci = 0; ci < 64; ++ci)
+					sw_spr_add_lut[32 + ci] = (((unsigned)glut[ci] * salpha * 0x8081u) >> 23) << 21;
+			}
+		}
+		else if (salpha != 255u)
+		{
+			for (int ci = 0; ci < 32; ++ci)
+			{
+				sr_t[ci] = (uint16_t)((unsigned)rlut[ci] * salpha + 1u);
+				sb_t[ci] = (uint16_t)((unsigned)blut[ci] * salpha + 1u);
+				dr_t[ci] = (uint16_t)((unsigned)ci * dw);
+				db_t[ci] = (uint16_t)((unsigned)ci * dw);
+			}
+			for (int ci = 0; ci < 64; ++ci)
+			{
+				sg_t[ci] = (uint16_t)((unsigned)glut[ci] * salpha + 1u);
+				dg_t[ci] = (uint16_t)((unsigned)ci * dw);
+			}
+		}
 		int left_prev = top, left_cur = top, right_prev = top, right_cur = top;
 		float left_x = 0.0f, right_x = 0.0f, left_slope = 0.0f, right_slope = 0.0f;
 		for (int y = scan_first; y <= scan_last; ++y)
@@ -5567,12 +6083,12 @@ static void span_raster_flex_triangle(const flex_screen_vertex_t a, const flex_s
 			while (left_cur != bottom && verts[left_cur]->y <= (y + 0.5f))
 			{
 				left_prev = left_cur;
-				left_cur = (left_cur + 1) % 3;
+				if (++left_cur == 3) left_cur = 0;
 			}
 			while (right_cur != bottom && verts[right_cur]->y <= (y + 0.5f))
 			{
 				right_prev = right_cur;
-				right_cur = (right_cur + 2) % 3;
+				if (--right_cur < 0) right_cur = 2;
 			}
 			const flex_screen_vertex_t *lp0 = verts[left_prev], *lp1 = verts[left_cur];
 			const flex_screen_vertex_t *rp0 = verts[right_prev], *rp1 = verts[right_cur];
@@ -5639,23 +6155,33 @@ static void span_raster_flex_triangle(const flex_screen_vertex_t a, const flex_s
 				sw_stats.bench_pixels_flex += (unsigned)block;
 				unsigned writes = 0;
 				const int x_end = x + block;
+				const int iu_last = iu + (block - 1) * du;
+				const int it_last = it + (block - 1) * dt;
+				const qboolean uv_in = iu >= 0 && (iu >> 16) < iw && iu_last >= 0 && (iu_last >> 16) < iw &&
+					it >= 0 && (it >> 16) < ih && it_last >= 0 && (it_last >> 16) < ih;
 				if (additive)
 				{
 					for (; x < x_end; ++x)
 					{
 						if (no_depth_test || ikey >= zb_row[x])
 						{
-							const uint16_t texel = tex[ClampI(it >> 16, 0, ih - 1) * iw + ClampI(iu >> 16, 0, iw - 1)];
+							const uint16_t texel = uv_in
+								? tex[(it >> 16) * iw + (iu >> 16)]
+								: tex[ClampI(it >> 16, 0, ih - 1) * iw + ClampI(iu >> 16, 0, iw - 1)];
 							if (texel != 0)
 							{
-								const unsigned mr = rlut[(texel >> 11) & 31u];
-								const unsigned mg = glut[(texel >> 5) & 63u];
-								const unsigned mb = blut[texel & 31u];
-								const uint16_t dst = fb_row[x];
-								const unsigned r = min(31u, ((unsigned)(dst >> 11) & 31u) + ((mr * salpha * 0x8081u) >> 23));
-								const unsigned g = min(63u, ((unsigned)(dst >> 5) & 63u) + ((mg * salpha * 0x8081u) >> 23));
-								const unsigned b_c = min(31u, (unsigned)(dst & 31u) + ((mb * salpha * 0x8081u) >> 23));
-								fb_row[x] = (uint16_t)((r << 11) | (g << 5) | b_c);
+								const uint32_t add = sw_spr_add_lut[(texel >> 11) & 31u] |
+									sw_spr_add_lut[32 + ((texel >> 5) & 63u)] |
+									sw_spr_add_lut[96 + (texel & 31u)];
+								if (add != 0)
+								{
+									const uint32_t d = fb_row[x];
+									uint32_t s = ((d | (d << 16)) & 0x07E0F81Fu) + add;
+									const uint32_t ov = s & 0x08010020u;
+									if (ov != 0)
+										s = (s | ((ov - (ov >> 5)) | (ov >> 6))) & 0x07E0F81Fu;
+									fb_row[x] = (uint16_t)(s | (s >> 16));
+								}
 							}
 						}
 						iu += du; it += dt; ikey += (uint32_t)face_ikey_step;
@@ -5667,7 +6193,9 @@ static void span_raster_flex_triangle(const flex_screen_vertex_t a, const flex_s
 					{
 						if (no_depth_test || ikey >= zb_row[x])
 						{
-							const uint16_t texel = tex[ClampI(it >> 16, 0, ih - 1) * iw + ClampI(iu >> 16, 0, iw - 1)];
+							const uint16_t texel = uv_in
+								? tex[(it >> 16) * iw + (iu >> 16)]
+								: tex[ClampI(it >> 16, 0, ih - 1) * iw + ClampI(iu >> 16, 0, iw - 1)];
 							if (texel != 0)
 							{
 								fb_row[x] = (uint16_t)(rhi[(texel >> 11) & 31u] |
@@ -5688,16 +6216,18 @@ static void span_raster_flex_triangle(const flex_screen_vertex_t a, const flex_s
 					{
 						if (no_depth_test || ikey >= zb_row[x])
 						{
-							const uint16_t texel = tex[ClampI(it >> 16, 0, ih - 1) * iw + ClampI(iu >> 16, 0, iw - 1)];
+							const uint16_t texel = uv_in
+								? tex[(it >> 16) * iw + (iu >> 16)]
+								: tex[ClampI(it >> 16, 0, ih - 1) * iw + ClampI(iu >> 16, 0, iw - 1)];
 							if (texel != 0)
 							{
-								const unsigned mr = rlut[(texel >> 11) & 31u];
-								const unsigned mg = glut[(texel >> 5) & 63u];
-								const unsigned mb = blut[texel & 31u];
 								const uint16_t dst = fb_row[x];
-								const unsigned r = ((mr * salpha + ((unsigned)(dst >> 11) & 31u) * dw) * 0x8081u) >> 23;
-								const unsigned g = ((mg * salpha + ((unsigned)(dst >> 5) & 63u) * dw) * 0x8081u) >> 23;
-								const unsigned b_c = ((mb * salpha + (unsigned)(dst & 31u) * dw) * 0x8081u) >> 23;
+								const unsigned ra = (unsigned)sr_t[(texel >> 11) & 31u] + (unsigned)dr_t[(dst >> 11) & 31u];
+								const unsigned ga = (unsigned)sg_t[(texel >> 5) & 63u] + (unsigned)dg_t[(dst >> 5) & 63u];
+								const unsigned ba = (unsigned)sb_t[texel & 31u] + (unsigned)db_t[dst & 31u];
+								const unsigned r = (ra + (ra >> 8)) >> 8;
+								const unsigned g = (ga + (ga >> 8)) >> 8;
+								const unsigned b_c = (ba + (ba >> 8)) >> 8;
 								fb_row[x] = (uint16_t)((r << 11) | (g << 5) | b_c);
 							}
 						}
@@ -8635,35 +9165,29 @@ void SW_RasterParticles(const refdef_t *fd)
 // original per-pixel walk (TAGXY prints, ZCOLLIDE counters, ZVIZ, ZSTRICT).
 #define SW_DL_RADIUS_MAX 64
 #define SW_DL_STRIDE (2 * SW_DL_RADIUS_MAX + 1)
-#define SW_DL_D2_MAX (SW_DL_RADIUS_MAX * SW_DL_RADIUS_MAX)
-static byte sw_dl_q[SW_DL_RADIUS_MAX + 1][SW_DL_D2_MAX + 1];
+static byte sw_dl_row_q[SW_DL_RADIUS_MAX + 1][SW_DL_RADIUS_MAX + 1][SW_DL_STRIDE];
 static byte sw_dl_extent[SW_DL_RADIUS_MAX + 1][SW_DL_STRIDE];
 static byte sw_dl_built[SW_DL_RADIUS_MAX + 1];
 
-#define SW_DL_COLOR_SLOTS 64
+#define SW_DL_COLOR_SLOTS 256
 typedef struct sw_dl_color_row_s {
 	uint32_t key;
 	byte valid;
 	int min_q;
-	uint32_t rb[256];
-	uint32_t g[256];
+	uint32_t rbg[256]; // packed (g6 << 21) | (r5 << 11) | b5 (mask 0x07E0F81F)
 } sw_dl_color_row_t;
 static sw_dl_color_row_t sw_dl_color_rows[SW_DL_COLOR_SLOTS];
 
 typedef struct sw_dl_ctx_s {
 	uint16_t *dst;          /*  0 */
 	const uint32_t *zbr;    /*  4 */
-	const byte *q_tab;      /*  8 */
-	const uint32_t *rb_tab; /* 12 */
-	const uint32_t *g_tab;  /* 16 */
-	uint32_t key;           /* 20 */
-	int count;              /* 24 */
-	int d2;                 /* 28 */
-	int dd2;                /* 32 */
-	int min_q;              /* 36 */
+	const byte *q_ptr;      /*  8 */
+	const uint32_t *rbg_tab;/* 12 */
+	uint32_t key;           /* 16 */
+	int count;              /* 20 */
 } sw_dl_ctx_t;
 
-typedef char sw_dl_ctx_size_check[sizeof(sw_dl_ctx_t) == 40 ? 1 : -1];
+typedef char sw_dl_ctx_size_check[sizeof(sw_dl_ctx_t) == 24 ? 1 : -1];
 sw_dl_ctx_t sw_dl_ctx;
 extern void sw_dl_row_pmmx(void);
 
@@ -8676,76 +9200,97 @@ __asm__(
 	"push ebx\n"
 	"push esi\n"
 	"push edi\n"
-	"sub esp, 12\n"
 	"mov edi, DWORD PTR [_sw_dl_ctx+0]\n"
 	"mov esi, DWORD PTR [_sw_dl_ctx+4]\n"
-	"mov ebp, DWORD PTR [_sw_dl_ctx+20]\n"
-	"mov ebx, DWORD PTR [_sw_dl_ctx+28]\n"
-	"mov ecx, DWORD PTR [_sw_dl_ctx+32]\n"
-	"sw_dl_loop:\n"
-	"cmp DWORD PTR [_sw_dl_ctx+24], 4\n"
-	"jl sw_dl_px1\n"
-	"cmp DWORD PTR [esi+0], ebp\n"
-	"jbe sw_dl_px1\n"
-	"cmp DWORD PTR [esi+4], ebp\n"
-	"jbe sw_dl_px1\n"
-	"cmp DWORD PTR [esi+8], ebp\n"
-	"jbe sw_dl_px1\n"
-	"cmp DWORD PTR [esi+12], ebp\n"
-	"jbe sw_dl_px1\n"
-	"lea ebx, DWORD PTR [ebx+ecx*4+12]\n"
-	"add ecx, 8\n"
-	"add edi, 8\n"
-	"add esi, 16\n"
-	"sub DWORD PTR [_sw_dl_ctx+24], 4\n"
-	"jnz sw_dl_loop\n"
-	"jmp sw_dl_done\n"
-	"sw_dl_px1:\n"
+	"mov ebx, DWORD PTR [_sw_dl_ctx+8]\n"
+	"mov ebp, DWORD PTR [_sw_dl_ctx+16]\n"
 	"cmp DWORD PTR [esi], ebp\n"
-	"ja sw_dl_skip\n"
-	"mov eax, DWORD PTR [_sw_dl_ctx+8]\n"
-	"movzx edx, BYTE PTR [eax+ebx]\n"
-	"cmp edx, DWORD PTR [_sw_dl_ctx+36]\n"
-	"jb sw_dl_skip\n"
-	"mov DWORD PTR [esp+0], ebx\n"
-	"mov DWORD PTR [esp+4], ecx\n"
-	"movzx eax, WORD PTR [edi]\n"
-	"mov DWORD PTR [esp+8], eax\n"
-	"mov ebx, eax\n"
-	"and ebx, 0xf81f\n"
+	"ja sw_dl_rej_enter\n"
+	"sw_dl_px1:\n"
+	"movzx edx, BYTE PTR [ebx]\n"
 	"mov ecx, DWORD PTR [_sw_dl_ctx+12]\n"
-	"add ebx, DWORD PTR [ecx+edx*4]\n"
-	"mov ecx, ebx\n"
-	"and ecx, 0x10020\n"
-	"mov eax, ecx\n"
-	"shr eax, 5\n"
-	"sub ecx, eax\n"
-	"or ebx, ecx\n"
-	"and ebx, 0xf81f\n"
-	"mov eax, DWORD PTR [esp+8]\n"
-	"and eax, 0x07e0\n"
-	"mov ecx, DWORD PTR [_sw_dl_ctx+16]\n"
-	"add eax, DWORD PTR [ecx+edx*4]\n"
-	"mov ecx, eax\n"
-	"and ecx, 0x0800\n"
-	"mov edx, ecx\n"
-	"shr edx, 6\n"
-	"sub ecx, edx\n"
-	"or eax, ecx\n"
-	"and eax, 0x07e0\n"
-	"or eax, ebx\n"
+	"mov ecx, DWORD PTR [ecx+edx*4]\n"
+	"test ecx, ecx\n"
+	"jz sw_dl_step1\n"
+	"movzx eax, WORD PTR [edi]\n"
+	"mov edx, eax\n"
+	"shl edx, 16\n"
+	"or eax, edx\n"
+	"and eax, 0x07e0f81f\n"
+	"add eax, ecx\n"
+	"mov edx, eax\n"
+	"and edx, 0x08010020\n"
+	"jz sw_dl_nosat\n"
+	"mov ecx, edx\n"
+	"shr ecx, 5\n"
+	"sub edx, ecx\n"
+	"shr ecx, 1\n"
+	"or edx, ecx\n"
+	"or eax, edx\n"
+	"and eax, 0x07e0f81f\n"
+	"sw_dl_nosat:\n"
+	"mov edx, eax\n"
+	"shr edx, 16\n"
+	"or eax, edx\n"
 	"mov WORD PTR [edi], ax\n"
-	"mov ebx, DWORD PTR [esp+0]\n"
-	"mov ecx, DWORD PTR [esp+4]\n"
-	"sw_dl_skip:\n"
-	"add ebx, ecx\n"
-	"add ecx, 2\n"
+	"sw_dl_step1:\n"
+	"inc ebx\n"
 	"add edi, 2\n"
 	"add esi, 4\n"
-	"dec DWORD PTR [_sw_dl_ctx+24]\n"
-	"jnz sw_dl_loop\n"
+	"dec DWORD PTR [_sw_dl_ctx+20]\n"
+	"jz sw_dl_done\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"jbe sw_dl_px1\n"
+	"sw_dl_rej_enter:\n"
+	"mov ecx, DWORD PTR [_sw_dl_ctx+20]\n"
+	"sw_dl_rej4:\n"
+	"cmp ecx, 4\n"
+	"jl sw_dl_rej1\n"
+	"cmp DWORD PTR [esi+0], ebp\n"
+	"jbe sw_dl_rej_to_px1\n"
+	"cmp DWORD PTR [esi+4], ebp\n"
+	"jbe sw_dl_rej_to_px1_1\n"
+	"cmp DWORD PTR [esi+8], ebp\n"
+	"jbe sw_dl_rej_to_px1_2\n"
+	"cmp DWORD PTR [esi+12], ebp\n"
+	"jbe sw_dl_rej_to_px1_3\n"
+	"add ebx, 4\n"
+	"add edi, 8\n"
+	"add esi, 16\n"
+	"sub ecx, 4\n"
+	"jnz sw_dl_rej4\n"
+	"jmp sw_dl_done\n"
+	"sw_dl_rej_to_px1_3:\n"
+	"add ebx, 3\n"
+	"add edi, 6\n"
+	"add esi, 12\n"
+	"sub ecx, 3\n"
+	"mov DWORD PTR [_sw_dl_ctx+20], ecx\n"
+	"jmp sw_dl_px1\n"
+	"sw_dl_rej_to_px1_2:\n"
+	"add ebx, 2\n"
+	"add edi, 4\n"
+	"add esi, 8\n"
+	"sub ecx, 2\n"
+	"mov DWORD PTR [_sw_dl_ctx+20], ecx\n"
+	"jmp sw_dl_px1\n"
+	"sw_dl_rej_to_px1_1:\n"
+	"inc ebx\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec ecx\n"
+	"sw_dl_rej_to_px1:\n"
+	"mov DWORD PTR [_sw_dl_ctx+20], ecx\n"
+	"jmp sw_dl_px1\n"
+	"sw_dl_rej1:\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"jbe sw_dl_rej_to_px1\n"
+	"inc ebx\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec ecx\n"
+	"jnz sw_dl_rej1\n"
 	"sw_dl_done:\n"
-	"add esp, 12\n"
 	"pop edi\n"
 	"pop esi\n"
 	"pop ebx\n"
@@ -8769,11 +9314,14 @@ static void sw_dl_build(const int radius)
 		}
 		sw_dl_extent[radius][SW_DL_RADIUS_MAX + py] = (byte)xmax;
 		sw_dl_extent[radius][SW_DL_RADIUS_MAX - py] = (byte)xmax;
+		byte *const qrow = sw_dl_row_q[radius][py];
 		for (int px = 0; px <= xmax; ++px)
 		{
 			const int d2 = px * px + py * py;
 			const float f = 1.0f - sqrtf((float)d2) * inv_r;
-			sw_dl_q[radius][d2] = (byte)ClampI(sw_lrint(f * 255.0f), 0, 255);
+			const byte q = (byte)ClampI(sw_lrint(f * 255.0f), 0, 255);
+			qrow[SW_DL_RADIUS_MAX + px] = q;
+			qrow[SW_DL_RADIUS_MAX - px] = q;
 		}
 	}
 }
@@ -8820,25 +9368,24 @@ void SW_RasterLights(const refdef_t *fd)
 		}
 		const uint32_t ckey = ((uint32_t)color << 8) | (uint32_t)light->color.a;
 		sw_dl_color_row_t *const color_row =
-			&sw_dl_color_rows[(ckey ^ (ckey >> 6) ^ (ckey >> 12)) & (SW_DL_COLOR_SLOTS - 1)];
+			&sw_dl_color_rows[(ckey * 2654435761u) >> 24];
 		if (!color_row->valid || color_row->key != ckey)
 		{
 			const unsigned sr = (color >> 8) & 0xF8u;
 			const unsigned sg = (color >> 3) & 0xFCu;
 			const unsigned sb = (color << 3) & 0xF8u;
-			const float q_to_alpha = ((float)light->color.a * 0.35f) * (1.0f / 255.0f);
+			const uint32_t qa_step = (uint32_t)sw_lrint((((float)light->color.a * 0.35f) * (65536.0f / 255.0f)));
+			uint32_t qa_acc = 0;
 			int min_q = 256;
-			for (int q = 0; q < 256; ++q)
+			for (int q = 0; q < 256; ++q, qa_acc += qa_step)
 			{
-				const unsigned alpha = (unsigned)(int)((float)q * q_to_alpha);
+				const unsigned alpha = qa_acc >> 16;
 				const uint32_t r5 = (((sr * alpha) * 0x8081u) >> 23) >> 3;
 				const uint32_t g6 = (((sg * alpha) * 0x8081u) >> 23) >> 2;
 				const uint32_t b5 = (((sb * alpha) * 0x8081u) >> 23) >> 3;
-				const uint32_t rb = (r5 << 11) | b5;
-				const uint32_t g = g6 << 5;
-				color_row->rb[q] = rb;
-				color_row->g[q] = g;
-				if ((rb | g) != 0 && min_q == 256)
+				const uint32_t rbg = (g6 << 21) | (r5 << 11) | b5;
+				color_row->rbg[q] = rbg;
+				if (rbg != 0 && min_q == 256)
 					min_q = q;
 			}
 			color_row->min_q = min_q;
@@ -8857,11 +9404,8 @@ void SW_RasterLights(const refdef_t *fd)
 		if (!sw_dl_built[r_eff])
 			sw_dl_build(r_eff);
 		const uint32_t key = (depth > 1e30f) ? 0xFFFFFFFFu : sw_depth_key(depth);
-		sw_dl_ctx.q_tab = sw_dl_q[radius];
-		sw_dl_ctx.rb_tab = color_row->rb;
-		sw_dl_ctx.g_tab = color_row->g;
+		sw_dl_ctx.rbg_tab = color_row->rbg;
 		sw_dl_ctx.key = key;
-		sw_dl_ctx.min_q = min_q;
 		const int py0 = max(-r_eff, -y);
 		const int py1 = min(r_eff, sw_height - 1 - y);
 		for (int py = py0; py <= py1; ++py)
@@ -8872,12 +9416,12 @@ void SW_RasterLights(const refdef_t *fd)
 			const int px1 = min((int)xmax, sw_width - 1 - x);
 			if (px0 > px1)
 				continue;
+			const int abs_py = py < 0 ? -py : py;
 			const size_t row_off = (size_t)dy * (size_t)sw_width + (size_t)(x + px0);
 			sw_dl_ctx.dst = sw_color + row_off;
 			sw_dl_ctx.zbr = sw_depth + row_off;
+			sw_dl_ctx.q_ptr = &sw_dl_row_q[radius][abs_py][SW_DL_RADIUS_MAX + px0];
 			sw_dl_ctx.count = px1 - px0 + 1;
-			sw_dl_ctx.d2 = py * py + px0 * px0;
-			sw_dl_ctx.dd2 = 2 * px0 + 1;
 			sw_dl_row_pmmx();
 		}
 		++sw_stats.dynamic_lights;
