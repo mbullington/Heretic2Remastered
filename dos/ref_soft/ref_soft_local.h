@@ -119,6 +119,7 @@ typedef struct sw_flex_vertex_s {
 typedef struct sw_flex_frame_s {
 	float scale[3];
 	float translate[3];
+	float origin_radius;
 	char name[16];
 	sw_flex_vertex_t *vertices;
 } sw_flex_frame_t;

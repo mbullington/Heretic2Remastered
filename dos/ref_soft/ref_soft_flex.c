@@ -292,12 +292,20 @@ static qboolean load_frames(sw_flex_t *flex, const flex_block_view_t *block)
 		const byte *frame_name;
 		if (!cursor_take(&cursor, sizeof(frame->name), &frame_name)) return false;
 		memcpy(frame->name, frame_name, sizeof(frame->name));
+		float max_r2 = 0.0f;
 		for (int vertex = 0; vertex < flex->header.num_xyz; ++vertex)
 		{
 			const byte *source;
 			if (!cursor_take(&cursor, 4, &source)) return false;
 			memcpy(&frame->vertices[vertex], source, 4);
+			const float px = (float)frame->vertices[vertex].v[0] * frame->scale[0] + frame->translate[0];
+			const float py = (float)frame->vertices[vertex].v[1] * frame->scale[1] + frame->translate[1];
+			const float pz = (float)frame->vertices[vertex].v[2] * frame->scale[2] + frame->translate[2];
+			const float r2 = px * px + py * py + pz * pz;
+			if (r2 > max_r2)
+				max_r2 = r2;
 		}
+		frame->origin_radius = sqrtf(max_r2);
 	}
 	return cursor.remaining == 0;
 }

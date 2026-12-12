@@ -4710,6 +4710,65 @@ static int flex_model_frame_index(const sw_model_t *model, const int frame)
 	return model->frame_remap != NULL ? model->frame_remap[frame] : frame;
 }
 
+// Conservative whole-entity cull: rejects a flex model whose world-space
+// bounding sphere lies outside the frustum or strictly behind already-drawn
+// opaque world depth. Never drops a visible pixel.
+static qboolean flex_sphere_culled(const vec3_t origin, const float radius, const qboolean allow_z_cull)
+{
+	const vec3_t delta = {
+		origin[0] - sw_refdef.vieworg[0],
+		origin[1] - sw_refdef.vieworg[1],
+		origin[2] - sw_refdef.vieworg[2]
+	};
+	const float vx = dot3(delta, view_right);
+	const float vy = dot3(delta, view_up);
+	const float vz = dot3(delta, view_forward);
+	const float r = radius + 0.5f;
+	if (vz + r < SW_NEAR_CLIP ||
+		vx - frustum_kx1 * vz > r * frustum_nx1 ||
+		frustum_kx0 * vz - vx > r * frustum_nx0 ||
+		vy - frustum_ky1 * vz > r * frustum_ny1 ||
+		frustum_ky0 * vz - vy > r * frustum_ny0)
+		return true;
+	if (!allow_z_cull || sw_depth == NULL || vz <= r + SW_NEAR_CLIP)
+		return false;
+	const float z_min = vz - r;
+	const float z_max = vz + r;
+	const float x_lo = (vx - r) / ((vx - r) >= 0.0f ? z_max : z_min);
+	const float x_hi = (vx + r) / ((vx + r) >= 0.0f ? z_min : z_max);
+	const float y_lo = (vy - r) / ((vy - r) >= 0.0f ? z_max : z_min);
+	const float y_hi = (vy + r) / ((vy + r) >= 0.0f ? z_min : z_max);
+	const float cx = sw_refdef.x + sw_refdef.width * 0.5f;
+	const float cy = sw_refdef.y + sw_refdef.height * 0.5f;
+	const int sx0 = ClampI(sw_floor_int(cx + x_lo * projection_x) - 1, 0, sw_width - 1);
+	const int sx1 = ClampI(sw_ceil_int(cx + x_hi * projection_x) + 1, 0, sw_width - 1);
+	const int sy0 = ClampI(sw_floor_int(cy - y_hi * projection_y) - 1, 0, sw_height - 1);
+	const int sy1 = ClampI(sw_ceil_int(cy - y_lo * projection_y) + 1, 0, sw_height - 1);
+	if (sx0 > sx1 || sy0 > sy1)
+		return true;
+	const int area = (sx1 - sx0 + 1) * (sy1 - sy0 + 1);
+	if (area > 8192)
+		return false;
+	const uint32_t max_key = sw_depth_key(1.0f / z_min) + 32u;
+	// 5-point fast reject: visible entities bail on the first probe.
+	const int mx = (sx0 + sx1) >> 1;
+	const int my = (sy0 + sy1) >> 1;
+	if (sw_depth[(size_t)my * sw_width + mx] <= max_key ||
+		sw_depth[(size_t)sy0 * sw_width + sx0] <= max_key ||
+		sw_depth[(size_t)sy0 * sw_width + sx1] <= max_key ||
+		sw_depth[(size_t)sy1 * sw_width + sx0] <= max_key ||
+		sw_depth[(size_t)sy1 * sw_width + sx1] <= max_key)
+		return false;
+	for (int y = sy0; y <= sy1; ++y)
+	{
+		const uint32_t *zrow = sw_depth + (size_t)y * sw_width;
+		for (int x = sx0; x <= sx1; ++x)
+			if (zrow[x] <= max_key)
+				return false;
+	}
+	return true;
+}
+
 void SW_RasterFlexEntity(const entity_t *entity, const sw_model_t *model, const qboolean shadow_pass)
 {
 	static vec3_t lerped[SW_MAX_FLEX_VERTS];
@@ -4739,6 +4798,29 @@ void SW_RasterFlexEntity(const entity_t *entity, const sw_model_t *model, const 
 	const float back_lerp = min(1.0f, max(0.0f, entity->backlerp));
 	const float front_lerp = 1.0f - back_lerp;
 	const float scale = entity->scale;
+	qboolean use_swap = flex->num_clusters > 0 && entity->swapFrame != NO_SWAP_FRAME &&
+		flex_model_frame_valid(model, entity->swapFrame);
+	const int swap_frame_index = flex_model_frame_index(model, entity->swapFrame);
+	const int old_swap_frame_index = flex_model_frame_index(model, entity->oldSwapFrame);
+	float local_radius = max(frame->origin_radius, old_frame->origin_radius);
+	if (use_swap)
+	{
+		local_radius = max(local_radius, flex->frames[swap_frame_index].origin_radius);
+		local_radius = max(local_radius, flex->frames[old_swap_frame_index].origin_radius);
+	}
+	float world_radius = local_radius * scale;
+	if (flex->num_clusters > 0)
+		world_radius *= 2.0f;
+	const qboolean allow_z_cull = !(entity->flags & RF_NODEPTHTEST) &&
+		sw_tile_bands == 0 && !sw_scan2_active() && sw_dbg_tag_x < 0;
+	const qboolean entity_culled = flex_sphere_culled(entity->origin, world_radius, allow_z_cull);
+	const qboolean need_refs = flex->reference_type != REF_NULL && flex->references != NULL &&
+		entity->referenceInfo != NULL && !(entity->flags & RF_IGNORE_REFS);
+	if (entity_culled && !need_refs)
+	{
+		sw_stats.bench_us_flex_prologue += (unsigned long long)(uclock() - prologue_start);
+		return;
+	}
 	float move[3];
 	float front[3];
 	float back[3];
@@ -4748,15 +4830,18 @@ void SW_RasterFlexEntity(const entity_t *entity, const sw_model_t *model, const 
 		front[axis] = front_lerp * frame->scale[axis] * scale;
 		back[axis] = back_lerp * old_frame->scale[axis] * scale;
 	}
-	const int shade_row = ((int)(entity->angles[1] * (SW_SHADEDOT_QUANT / (2.0f * (float)M_PI))) & (SW_SHADEDOT_QUANT - 1));
-	for (int vertex = 0; vertex < flex->render_num_xyz; ++vertex)
+	if (!entity_culled)
 	{
-		for (int axis = 0; axis < 3; ++axis)
-			lerped[vertex][axis] = sw_byte2float[frame->vertices[vertex].v[axis]] * front[axis] +
-				sw_byte2float[old_frame->vertices[vertex].v[axis]] * back[axis] + move[axis];
-		const float current = r_avertexnormal_dots[shade_row][frame->vertices[vertex].lightnormalindex];
-		const float old = r_avertexnormal_dots[shade_row][old_frame->vertices[vertex].lightnormalindex];
-		intensities[vertex] = current * front_lerp + old * back_lerp;
+		const int shade_row = (sw_lrint(entity->angles[1] * (SW_SHADEDOT_QUANT / (2.0f * (float)M_PI))) & (SW_SHADEDOT_QUANT - 1));
+		for (int vertex = 0; vertex < flex->render_num_xyz; ++vertex)
+		{
+			for (int axis = 0; axis < 3; ++axis)
+				lerped[vertex][axis] = sw_byte2float[frame->vertices[vertex].v[axis]] * front[axis] +
+					sw_byte2float[old_frame->vertices[vertex].v[axis]] * back[axis] + move[axis];
+			const float current = r_avertexnormal_dots[shade_row][frame->vertices[vertex].lightnormalindex];
+			const float old = r_avertexnormal_dots[shade_row][old_frame->vertices[vertex].lightnormalindex];
+			intensities[vertex] = current * front_lerp + old * back_lerp;
+		}
 	}
 	Placement_t current_joints[SW_MAX_FLEX_JOINTS];
 	matrix3_t current_rotations[SW_MAX_FLEX_JOINTS];
@@ -4769,26 +4854,27 @@ void SW_RasterFlexEntity(const entity_t *entity, const sw_model_t *model, const 
 				&flex->skeleton_placements[old_frame_index * flex->num_clusters + joint], move, front, back, &current_joints[joint]);
 		have_rotations = make_flex_rotations(entity, flex->num_clusters, current_joints,
 			current_rotations, current_joint_indices);
-		if (have_rotations)
+		if (have_rotations && !entity_culled)
 			rotate_flex_clusters(flex, current_joints, current_rotations, lerped);
 	}
-	sw_stats.bench_flex_vertex_lerps += (unsigned)flex->render_num_xyz;
+	if (!entity_culled)
+		sw_stats.bench_flex_vertex_lerps += (unsigned)flex->render_num_xyz;
 	sw_stats.bench_us_flex_prologue += (unsigned long long)(uclock() - prologue_start);
-	const float cr = cosf(-entity->angles[2]);
-	const float sr = sinf(-entity->angles[2]);
-	const float cp = cosf(-entity->angles[0]);
-	const float sp = sinf(-entity->angles[0]);
-	const float cy = cosf(entity->angles[1]);
-	const float sy = sinf(entity->angles[1]);
+	float cr = 0.0f, sr = 0.0f, cp = 0.0f, sp = 0.0f, cy = 0.0f, sy = 0.0f;
 	float ent_view_m[3][3];
 	float ent_view_t[3];
-	flex_fused_view_matrix(cr, sr, cp, sp, cy, sy, entity->origin, ent_view_m, ent_view_t);
-	flex_proj_cache_reset();
+	if (!entity_culled)
+	{
+		cr = cosf(-entity->angles[2]);
+		sr = sinf(-entity->angles[2]);
+		cp = cosf(-entity->angles[0]);
+		sp = sinf(-entity->angles[0]);
+		cy = cosf(entity->angles[1]);
+		sy = sinf(entity->angles[1]);
+		flex_fused_view_matrix(cr, sr, cp, sp, cy, sy, entity->origin, ent_view_m, ent_view_t);
+		flex_proj_cache_reset();
+	}
 	const uclock_t swaprefs_start = uclock();
-	qboolean use_swap = flex->num_clusters > 0 && entity->swapFrame != NO_SWAP_FRAME &&
-		flex_model_frame_valid(model, entity->swapFrame);
-	const int swap_frame_index = flex_model_frame_index(model, entity->swapFrame);
-	const int old_swap_frame_index = flex_model_frame_index(model, entity->oldSwapFrame);
 	Placement_t swap_joints[SW_MAX_FLEX_JOINTS];
 	matrix3_t swap_rotations[SW_MAX_FLEX_JOINTS];
 	int swap_joint_indices[SW_MAX_FLEX_JOINTS] = { 0 };
@@ -4805,31 +4891,36 @@ void SW_RasterFlexEntity(const entity_t *entity, const sw_model_t *model, const 
 			swap_front[axis] = front_lerp * swap_frame->scale[axis] * scale;
 			swap_back[axis] = back_lerp * old_swap_frame->scale[axis] * scale;
 		}
-		for (int vertex = 0; vertex < flex->cluster_counts[0]; ++vertex)
+		if (!entity_culled)
 		{
-			const int index = flex->cluster_vertices[0][vertex];
-			for (int axis = 0; axis < 3; ++axis)
-				lerped[index][axis] = sw_byte2float[swap_frame->vertices[index].v[axis]] * swap_front[axis] +
-					sw_byte2float[old_swap_frame->vertices[index].v[axis]] * swap_back[axis] + swap_move[axis];
+			for (int vertex = 0; vertex < flex->cluster_counts[0]; ++vertex)
+			{
+				const int index = flex->cluster_vertices[0][vertex];
+				for (int axis = 0; axis < 3; ++axis)
+					lerped[index][axis] = sw_byte2float[swap_frame->vertices[index].v[axis]] * swap_front[axis] +
+						sw_byte2float[old_swap_frame->vertices[index].v[axis]] * swap_back[axis] + swap_move[axis];
+			}
 		}
 		for (int joint = 0; joint < flex->num_clusters; ++joint)
 			interpolate_flex_placement(&flex->skeleton_placements[swap_frame_index * flex->num_clusters + joint],
 				&flex->skeleton_placements[old_swap_frame_index * flex->num_clusters + joint], swap_move, swap_front, swap_back, &swap_joints[joint]);
 		if (make_flex_rotations(entity, flex->num_clusters, swap_joints, swap_rotations, swap_joint_indices))
 		{
-			rotate_flex_clusters(flex, swap_joints, swap_rotations, lerped);
-			for (int vertex = 0; vertex < flex->cluster_counts[0]; ++vertex)
+			if (!entity_culled)
 			{
-				const int index = flex->cluster_vertices[0][vertex];
-				VectorSubtract(lerped[index], swap_joints[0].origin, lerped[index]);
-				VectorAdd(lerped[index], current_joints[0].origin, lerped[index]);
+				rotate_flex_clusters(flex, swap_joints, swap_rotations, lerped);
+				for (int vertex = 0; vertex < flex->cluster_counts[0]; ++vertex)
+				{
+					const int index = flex->cluster_vertices[0][vertex];
+					VectorSubtract(lerped[index], swap_joints[0].origin, lerped[index]);
+					VectorAdd(lerped[index], current_joints[0].origin, lerped[index]);
+				}
 			}
 		}
 		else
 			use_swap = false;
 	}
-	if (flex->reference_type != REF_NULL && flex->references != NULL && entity->referenceInfo != NULL &&
-		!(entity->flags & RF_IGNORE_REFS))
+	if (need_refs)
 	{
 		LERPedReferences_t *reference_info = entity->referenceInfo;
 		reference_info->refType = flex->reference_type;
@@ -4883,6 +4974,8 @@ void SW_RasterFlexEntity(const entity_t *entity, const sw_model_t *model, const 
 	}
 	const uclock_t tris_start = uclock();
 	sw_stats.bench_us_flex_swaprefs += (unsigned long long)(tris_start - swaprefs_start);
+	if (entity_culled)
+		return;
 	float base_light[3];
 	flex_light(entity, base_light);
 	sw_image_t *base_skin = entity->skin;
