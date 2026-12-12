@@ -4931,14 +4931,20 @@ static qboolean make_flex_rotations(const entity_t *entity, const int count,
 	return true;
 }
 
+static unsigned sw_flex_vused[SW_MAX_FLEX_VERTS];
+static unsigned sw_flex_vused_seq;
+
 static void rotate_flex_clusters(const sw_flex_t *flex,
 	const Placement_t joints[SW_MAX_FLEX_JOINTS],
-	const matrix3_t rotations[SW_MAX_FLEX_JOINTS], vec3_t *vertices)
+	const matrix3_t rotations[SW_MAX_FLEX_JOINTS], vec3_t *vertices, const unsigned used_seq)
 {
 	for (int joint = flex->num_clusters - 1; joint >= 0; --joint)
 		for (int index = 0; index < flex->cluster_counts[joint]; ++index)
-			RotatePointAboutLocalOrigin(rotations[joint], joints[joint].origin,
-				vertices[flex->cluster_vertices[joint][index]]);
+		{
+			const int vi = flex->cluster_vertices[joint][index];
+			if (sw_flex_vused[vi] == used_seq)
+				RotatePointAboutLocalOrigin(rotations[joint], joints[joint].origin, vertices[vi]);
+		}
 }
 
 static void entity_transform_basis(const vec3_t origin, const float cr, const float sr, const float cp,
@@ -5623,7 +5629,8 @@ static void sw_flex_lut_init(void)
 	}
 }
 
-#define SW_FLEX_MASK_CACHE_SIZE 256
+#define SW_FLEX_MASK_CACHE_BITS 12
+#define SW_FLEX_MASK_CACHE_SIZE (1 << SW_FLEX_MASK_CACHE_BITS)
 #define SW_FLEX_MASK_MAX 9
 
 typedef struct flex_mask_shape_s {
@@ -5647,12 +5654,6 @@ static flex_mask_shape_t sw_flex_mask_cache[SW_FLEX_MASK_CACHE_SIZE];
 static int sw_flex_mask_stride;
 static float sw_flex_vcolor[SW_MAX_FLEX_VERTS][3];
 
-static int flex_mask_orient(const flex_mask_vertex_t *a, const flex_mask_vertex_t *b,
-	const int x, const int y)
-{
-	return (b->x - a->x) * (y - a->y) - (b->y - a->y) * (x - a->x);
-}
-
 static const flex_mask_shape_t *flex_mask_shape(const flex_mask_vertex_t vertices[3],
 	const int origin_x, const int origin_y, const int width, const int height)
 {
@@ -5661,61 +5662,63 @@ static const flex_mask_shape_t *flex_mask_shape(const flex_mask_vertex_t vertice
 		memset(sw_flex_mask_cache, 0, sizeof(sw_flex_mask_cache));
 		sw_flex_mask_stride = sw_width;
 	}
-	int local_x[3], local_y[3];
-	unsigned key = 0;
-	for (int corner = 0; corner < 3; ++corner)
-	{
-		local_x[corner] = vertices[corner].x - origin_x;
-		local_y[corner] = vertices[corner].y - origin_y;
-		const unsigned point = (unsigned)(local_y[corner] * (SW_FLEX_MASK_MAX + 1) + local_x[corner]);
-		key = key * ((SW_FLEX_MASK_MAX + 1) * (SW_FLEX_MASK_MAX + 1)) + point;
-	}
-	flex_mask_shape_t *shape = &sw_flex_mask_cache[key & (SW_FLEX_MASK_CACHE_SIZE - 1)];
+	const int lx0 = vertices[0].x - origin_x, ly0 = vertices[0].y - origin_y;
+	const int lx1 = vertices[1].x - origin_x, ly1 = vertices[1].y - origin_y;
+	const int lx2 = vertices[2].x - origin_x, ly2 = vertices[2].y - origin_y;
+	const unsigned p0 = (unsigned)(ly0 * (SW_FLEX_MASK_MAX + 1) + lx0);
+	const unsigned p1 = (unsigned)(ly1 * (SW_FLEX_MASK_MAX + 1) + lx1);
+	const unsigned p2 = (unsigned)(ly2 * (SW_FLEX_MASK_MAX + 1) + lx2);
+	const unsigned key = (p0 * 100u + p1) * 100u + p2;
+	flex_mask_shape_t *shape = &sw_flex_mask_cache[(key * 2654435761u) >> (32 - SW_FLEX_MASK_CACHE_BITS)];
 	if (shape->key_plus_one == key + 1u)
 		return shape;
 	shape->key_plus_one = key + 1u;
 	shape->count = 0;
 	shape->width = (byte)width;
 	shape->height = (byte)height;
-	flex_mask_vertex_t local[3] = { vertices[0], vertices[1], vertices[2] };
-	for (int corner = 0; corner < 3; ++corner)
-	{
-		local[corner].x = local_x[corner];
-		local[corner].y = local_y[corner];
-	}
+	// Incremental integer edge functions: e_i(x,y) = (bx-ax)*(y-ay) - (by-ay)*(x-ax).
+	const int dx0 = lx2 - lx1, dy0 = ly2 - ly1;
+	const int dx1 = lx0 - lx2, dy1 = ly0 - ly2;
+	const int dx2 = lx1 - lx0, dy2 = ly1 - ly0;
+	int row_e0 = -dx0 * ly1 + dy0 * lx1;
+	int row_e1 = -dx1 * ly2 + dy1 * lx2;
+	int row_e2 = -dx2 * ly0 + dy2 * lx0;
 	const int stride = sw_width;
-	for (int y = 0; y < height; ++y)
-		for (int x = 0; x < width; ++x)
+	int row_off = 0;
+	for (int y = 0; y < height; ++y, row_e0 += dx0, row_e1 += dx1, row_e2 += dx2, row_off += stride)
+	{
+		int e0 = row_e0, e1 = row_e1, e2 = row_e2;
+		for (int x = 0; x < width; ++x, e0 -= dy0, e1 -= dy1, e2 -= dy2)
 		{
-			const int e0 = flex_mask_orient(&local[1], &local[2], x, y);
-			const int e1 = flex_mask_orient(&local[2], &local[0], x, y);
-			const int e2 = flex_mask_orient(&local[0], &local[1], x, y);
-			if (e0 >= 0 && e1 >= 0 && e2 >= 0)
+			if ((e0 | e1 | e2) >= 0)
 			{
 				const int point = shape->count++;
 				shape->x[point] = (byte)x;
 				shape->y[point] = (byte)y;
-				shape->offset[point] = (short)(y * stride + x);
+				shape->offset[point] = (short)(row_off + x);
 				shape->source[point] = (byte)(e0 >= e1 && e0 >= e2 ? 0 : (e1 >= e2 ? 1 : 2));
 			}
 		}
+	}
 	return shape;
 }
 
 typedef struct sw_flex_bproj_s {
-	float x;
-	float y;
-	float inverse_z;
-	int ix;
-	int iy;
-	uint32_t depth_key;
-	unsigned seq;
-	short cr, cg, cb;
-	byte outcode;
-	byte ilvl;
+	float x;            /*  0 */
+	float y;            /*  4 */
+	float inverse_z;    /*  8 */
+	int ix;             /* 12 */
+	int iy;             /* 16 */
+	uint32_t depth_key; /* 20 */
+	short cr, cg;       /* 24 */
+	short cb;           /* 28 */
+	byte outcode;       /* 30 */
+	byte ilvl;          /* 31 */
 } sw_flex_bproj_t;
 
+typedef char sw_flex_bproj_size_check[sizeof(sw_flex_bproj_t) == 32 ? 1 : -1];
 static sw_flex_bproj_t sw_flex_bproj[SW_MAX_FLEX_VERTS];
+static unsigned sw_flex_bproj_seq_arr[SW_MAX_FLEX_VERTS];
 static unsigned sw_flex_bproj_seq;
 
 static qboolean flex_mask_opaque_fast(const sw_flex_bproj_t *p0, const sw_flex_bproj_t *p1,
@@ -6029,6 +6032,325 @@ __asm__(
 	"pop ebp\n"
 	"ret\n"
 	".att_syntax prefix\n");
+
+// Dedicated zero-float-per-scanline flat-lit affine triangle rasterizer.
+// Called for opaque flex triangles whose intensity variation across vertices
+// is < 0.45 (the ~90% common case). Uses 100% integer fixed-point scanline
+// stepping + _sw_flex_flat_span_pmmx.
+static __attribute__((noinline)) void span_raster_flex_flat_affine(
+	const sw_flex_bproj_t *p0, const sw_flex_bproj_t *p1, const sw_flex_bproj_t *p2,
+	const float st[3][2], const float avg_i, const float denom, const sw_image_t *image)
+{
+	if (!sw_flexlut_ready)
+		sw_flex_lut_init();
+	if (!isfinite(denom) || fabsf(denom) < 0.0001f)
+		return;
+	const sw_flex_bproj_t *verts[3] = { p0, p1, p2 };
+	int top = 0, bottom = 0;
+	if (p1->y < verts[top]->y) top = 1;
+	if (p2->y < verts[top]->y) top = 2;
+	if (p1->y > verts[bottom]->y) bottom = 1;
+	if (p2->y > verts[bottom]->y) bottom = 2;
+	const int scan_first = ClampI(sw_ceil_int(verts[top]->y - 0.5f), 0, sw_height - 1);
+	const int scan_last = ClampI(sw_ceil_int(verts[bottom]->y - 0.5f) - 1, 0, sw_height - 1);
+	if (scan_first > scan_last)
+		return;
+
+	const float x10 = p1->x - p0->x, y10 = p1->y - p0->y;
+	const float x20 = p2->x - p0->x, y20 = p2->y - p0->y;
+	const float inv = 1.0f / denom;
+	const int iw = image->width;
+	const int ih = image->height;
+	const float fw = (float)iw, fh = (float)ih;
+	const float s0 = st[0][0] * fw, t0 = st[0][1] * fh;
+	const float ds10 = st[1][0] * fw - s0, ds20 = st[2][0] * fw - s0;
+	const float dt10 = st[1][1] * fh - t0, dt20 = st[2][1] * fh - t0;
+	const float dw10 = p1->inverse_z - p0->inverse_z, dw20 = p2->inverse_z - p0->inverse_z;
+	const float gs_x = (ds10 * y20 - ds20 * y10) * inv;
+	const float gs_y = (ds20 * x10 - ds10 * x20) * inv;
+	const float gt_x = (dt10 * y20 - dt20 * y10) * inv;
+	const float gt_y = (dt20 * x10 - dt10 * x20) * inv;
+	const float gw_x = (dw10 * y20 - dw20 * y10) * inv;
+	const float gw_y = (dw20 * x10 - dw10 * x20) * inv;
+
+	const int du_x = sw_lrint(gs_x * 65536.0f);
+	const int dt_x = sw_lrint(gt_x * 65536.0f);
+	const int dk_x = sw_lrint(gw_x * SW_DEPTH_SCALE);
+	const uint16_t *const flat_rhi = sw_flex5r_hi[ClampI(sw_lrint(avg_i * sw_flex_affine_base[0] * 256.0f), 0, 512)];
+	const uint16_t *const flat_gmid = sw_flex6g_mid[ClampI(sw_lrint(avg_i * sw_flex_affine_base[1] * 256.0f), 0, 512)];
+	const byte *const flat_blut = sw_flex5lut[ClampI(sw_lrint(avg_i * sw_flex_affine_base[2] * 256.0f), 0, 512)];
+
+	sw_flex_span_ctx.pix = image->pixels;
+	sw_flex_span_ctx.r_hi = flat_rhi;
+	sw_flex_span_ctx.g_mid = flat_gmid;
+	sw_flex_span_ctx.b_lo = flat_blut;
+	sw_flex_span_ctx.iw = iw;
+	sw_flex_span_ctx.du = du_x;
+	sw_flex_span_ctx.dt = dt_x;
+	sw_flex_span_ctx.ikey_step = dk_x;
+
+	const int max_u = (iw - 1) << 16;
+	const int max_v = (ih - 1) << 16;
+	const qboolean has_key = !image->no_zero_texel;
+
+	int left_prev = top, left_cur = top, right_prev = top, right_cur = top;
+	int y = scan_first;
+	while (left_cur != bottom && verts[left_cur]->y <= (y + 0.5f))
+	{
+		left_prev = left_cur;
+		left_cur = (left_cur + 1) % 3;
+	}
+	while (right_cur != bottom && verts[right_cur]->y <= (y + 0.5f))
+	{
+		right_prev = right_cur;
+		right_cur = (right_cur + 2) % 3;
+	}
+	const sw_flex_bproj_t *lp0 = verts[left_prev], *lp1 = verts[left_cur];
+	const sw_flex_bproj_t *rp0 = verts[right_prev], *rp1 = verts[right_cur];
+	float left_slope = lp1->y > lp0->y ? (lp1->x - lp0->x) / (lp1->y - lp0->y) : 0.0f;
+	float right_slope = rp1->y > rp0->y ? (rp1->x - rp0->x) / (rp1->y - rp0->y) : 0.0f;
+	float left_x = lp0->x + (lp1->y > lp0->y ? ((y + 0.5f) - lp0->y) * left_slope : 0.0f);
+	float right_x = rp0->x + (rp1->y > rp0->y ? ((y + 0.5f) - rp0->y) * right_slope : 0.0f);
+	int left_ix = 0, left_istep = 0, right_ix = 0, right_istep = 0;
+	qboolean edges_fixed = fabsf(left_x) < 16000.0f && fabsf(left_slope) < 8192.0f &&
+		fabsf(right_x) < 16000.0f && fabsf(right_slope) < 8192.0f;
+	if (edges_fixed)
+	{
+		left_ix = sw_lrint(left_x * 65536.0f);
+		left_istep = sw_lrint(left_slope * 65536.0f);
+		right_ix = sw_lrint(right_x * 65536.0f);
+		right_istep = sw_lrint(right_slope * 65536.0f);
+	}
+
+	const int x_ref = ClampI(verts[top]->ix, 0, sw_width - 1);
+	const float dx0 = (float)x_ref + 0.5f - p0->x;
+	const float dy0 = (float)y + 0.5f - p0->y;
+	const float w0_ref = p0->inverse_z + gw_x * dx0 + gw_y * dy0;
+	const qboolean int_attr_ok =
+		w0_ref > 0.0f && w0_ref < 0.99f &&
+		p0->inverse_z < 0.99f && p1->inverse_z < 0.99f && p2->inverse_z < 0.99f &&
+		fabsf(gs_x) < 4096.0f && fabsf(gs_y) < 4096.0f &&
+		fabsf(gt_x) < 4096.0f && fabsf(gt_y) < 4096.0f &&
+		fabsf(gw_x) < 0.1f && fabsf(gw_y) < 0.1f;
+
+	int base_iu = 0, base_it = 0, base_ik = 0, du_y = 0, dt_y = 0, dk_y = 0;
+	float row_s = 0.0f, row_t = 0.0f, row_w = 0.0f;
+	if (int_attr_ok)
+	{
+		base_iu = sw_lrint((s0 + gs_x * dx0 + gs_y * dy0) * 65536.0f);
+		base_it = sw_lrint((t0 + gt_x * dx0 + gt_y * dy0) * 65536.0f);
+		base_ik = sw_lrint(w0_ref * SW_DEPTH_SCALE);
+		du_y = sw_lrint(gs_y * 65536.0f);
+		dt_y = sw_lrint(gt_y * 65536.0f);
+		dk_y = sw_lrint(gw_y * SW_DEPTH_SCALE);
+	}
+	else
+	{
+		const float x_org = 0.5f - p0->x;
+		row_s = s0 + gs_x * x_org + gs_y * dy0;
+		row_t = t0 + gt_x * x_org + gt_y * dy0;
+		row_w = p0->inverse_z + gw_x * x_org + gw_y * dy0;
+	}
+
+	uint16_t *fb_row = sw_color + (size_t)y * (size_t)sw_width;
+	uint32_t *zb_row = sw_depth + (size_t)y * (size_t)sw_width;
+
+	while (y <= scan_last)
+	{
+		int phase_last = scan_last;
+		if (left_cur != bottom)
+			phase_last = min(phase_last, sw_ceil_int(verts[left_cur]->y - 0.5f) - 1);
+		if (right_cur != bottom)
+			phase_last = min(phase_last, sw_ceil_int(verts[right_cur]->y - 0.5f) - 1);
+		if (edges_fixed && int_attr_ok)
+		{
+			for (; y <= phase_last; ++y, base_iu += du_y, base_it += dt_y, base_ik += dk_y,
+				fb_row += sw_width, zb_row += sw_width)
+			{
+				++sw_stats.bench_flex_spans;
+				const int min_ix = left_ix < right_ix ? left_ix : right_ix;
+				const int max_ix = left_ix > right_ix ? left_ix : right_ix;
+				const int xa = ClampI((min_ix + 0x7FFF) >> 16, 0, sw_width - 1);
+				const int xb = ClampI(((max_ix + 0x7FFF) >> 16) - 1, 0, sw_width - 1);
+				left_ix += left_istep;
+				right_ix += right_istep;
+				if (xa > xb)
+					continue;
+				++sw_stats.bench_flex_blocks;
+				const int dx = xa - x_ref;
+				int iu = base_iu + dx * du_x;
+				int it = base_it + dx * dt_x;
+				uint32_t ikey = (uint32_t)(base_ik + dx * dk_x);
+				const int count = xb - xa + 1;
+				const int iu_last = iu + (count - 1) * du_x;
+				const int it_last = it + (count - 1) * dt_x;
+				sw_stats.bench_pixels_flex += (unsigned)count;
+				if ((unsigned)iu <= (unsigned)max_u && (unsigned)iu_last <= (unsigned)max_u &&
+					(unsigned)it <= (unsigned)max_v && (unsigned)it_last <= (unsigned)max_v)
+				{
+					sw_flex_span_ctx.fb = fb_row + xa;
+					sw_flex_span_ctx.zb = zb_row + xa;
+					sw_flex_span_ctx.count = count;
+					sw_flex_span_ctx.iu = iu;
+					sw_flex_span_ctx.it = it;
+					sw_flex_span_ctx.ikey = ikey;
+					sw_flex_span_ctx.writes = 0;
+					sw_flex_flat_span_pmmx();
+					sw_stats.depth_writes += sw_flex_span_ctx.writes;
+				}
+				else
+				{
+					const uint16_t *const pix = image->pixels;
+					unsigned writes = 0;
+					for (int x = xa; x <= xb; ++x)
+					{
+						if (ikey >= zb_row[x])
+						{
+							const int tx = ClampI(iu >> 16, 0, iw - 1);
+							const int ty = ClampI(it >> 16, 0, ih - 1);
+							const uint16_t texel = pix[ty * iw + tx];
+							if (!has_key || texel != 0)
+							{
+								fb_row[x] = (uint16_t)(flat_rhi[(texel >> 11) & 31] |
+									flat_gmid[(texel >> 5) & 63] | flat_blut[texel & 31]);
+								zb_row[x] = ikey;
+								++writes;
+							}
+						}
+						iu += du_x; it += dt_x; ikey += (uint32_t)dk_x;
+					}
+					sw_stats.depth_writes += writes;
+				}
+			}
+		}
+		else
+		{
+			for (; y <= phase_last; ++y, left_x += left_slope, right_x += right_slope,
+				base_iu += du_y, base_it += dt_y, base_ik += dk_y,
+				row_s += gs_y, row_t += gt_y, row_w += gw_y,
+				fb_row += sw_width, zb_row += sw_width)
+			{
+				++sw_stats.bench_flex_spans;
+				int xa, xb;
+				if (edges_fixed)
+				{
+					const int min_ix = left_ix < right_ix ? left_ix : right_ix;
+					const int max_ix = left_ix > right_ix ? left_ix : right_ix;
+					xa = ClampI((min_ix + 0x7FFF) >> 16, 0, sw_width - 1);
+					xb = ClampI(((max_ix + 0x7FFF) >> 16) - 1, 0, sw_width - 1);
+					left_ix += left_istep;
+					right_ix += right_istep;
+				}
+				else
+				{
+					xa = ClampI(sw_ceil_int(min(left_x, right_x) - 0.5f), 0, sw_width - 1);
+					xb = ClampI(sw_ceil_int(max(left_x, right_x) - 0.5f) - 1, 0, sw_width - 1);
+				}
+				if (xa > xb)
+					continue;
+				++sw_stats.bench_flex_blocks;
+				int iu, it;
+				uint32_t ikey;
+				if (int_attr_ok)
+				{
+					const int dx = xa - x_ref;
+					iu = base_iu + dx * du_x;
+					it = base_it + dx * dt_x;
+					ikey = (uint32_t)(base_ik + dx * dk_x);
+				}
+				else
+				{
+					const float fxa = (float)xa;
+					iu = sw_lrint((row_s + gs_x * fxa) * 65536.0f);
+					it = sw_lrint((row_t + gt_x * fxa) * 65536.0f);
+					ikey = sw_depth_key(row_w + gw_x * fxa);
+				}
+				const int count = xb - xa + 1;
+				const int iu_last = iu + (count - 1) * du_x;
+				const int it_last = it + (count - 1) * dt_x;
+				sw_stats.bench_pixels_flex += (unsigned)count;
+				if ((unsigned)iu <= (unsigned)max_u && (unsigned)iu_last <= (unsigned)max_u &&
+					(unsigned)it <= (unsigned)max_v && (unsigned)it_last <= (unsigned)max_v)
+				{
+					sw_flex_span_ctx.fb = fb_row + xa;
+					sw_flex_span_ctx.zb = zb_row + xa;
+					sw_flex_span_ctx.count = count;
+					sw_flex_span_ctx.iu = iu;
+					sw_flex_span_ctx.it = it;
+					sw_flex_span_ctx.ikey = ikey;
+					sw_flex_span_ctx.writes = 0;
+					sw_flex_flat_span_pmmx();
+					sw_stats.depth_writes += sw_flex_span_ctx.writes;
+				}
+				else
+				{
+					const uint16_t *const pix = image->pixels;
+					unsigned writes = 0;
+					for (int x = xa; x <= xb; ++x)
+					{
+						if (ikey >= zb_row[x])
+						{
+							const int tx = ClampI(iu >> 16, 0, iw - 1);
+							const int ty = ClampI(it >> 16, 0, ih - 1);
+							const uint16_t texel = pix[ty * iw + tx];
+							if (!has_key || texel != 0)
+							{
+								fb_row[x] = (uint16_t)(flat_rhi[(texel >> 11) & 31] |
+									flat_gmid[(texel >> 5) & 63] | flat_blut[texel & 31]);
+								zb_row[x] = ikey;
+								++writes;
+							}
+						}
+						iu += du_x; it += dt_x; ikey += (uint32_t)dk_x;
+					}
+					sw_stats.depth_writes += writes;
+				}
+			}
+		}
+		if (y > scan_last)
+			break;
+		qboolean edge_changed = false;
+		if (left_cur != bottom && verts[left_cur]->y <= (y + 0.5f))
+		{
+			do {
+				left_prev = left_cur;
+				left_cur = (left_cur + 1) % 3;
+			} while (left_cur != bottom && verts[left_cur]->y <= (y + 0.5f));
+			lp0 = verts[left_prev];
+			lp1 = verts[left_cur];
+			left_slope = lp1->y > lp0->y ? (lp1->x - lp0->x) / (lp1->y - lp0->y) : 0.0f;
+			left_x = lp0->x + (lp1->y > lp0->y ? ((y + 0.5f) - lp0->y) * left_slope : 0.0f);
+			edge_changed = true;
+		}
+		if (right_cur != bottom && verts[right_cur]->y <= (y + 0.5f))
+		{
+			do {
+				right_prev = right_cur;
+				right_cur = (right_cur + 2) % 3;
+			} while (right_cur != bottom && verts[right_cur]->y <= (y + 0.5f));
+			rp0 = verts[right_prev];
+			rp1 = verts[right_cur];
+			right_slope = rp1->y > rp0->y ? (rp1->x - rp0->x) / (rp1->y - rp0->y) : 0.0f;
+			right_x = rp0->x + (rp1->y > rp0->y ? ((y + 0.5f) - rp0->y) * right_slope : 0.0f);
+			edge_changed = true;
+		}
+		if (edge_changed)
+		{
+			edges_fixed = fabsf(left_x) < 16000.0f && fabsf(left_slope) < 8192.0f &&
+				fabsf(right_x) < 16000.0f && fabsf(right_slope) < 8192.0f;
+			if (edges_fixed)
+			{
+				left_ix = sw_lrint(left_x * 65536.0f);
+				left_istep = sw_lrint(left_slope * 65536.0f);
+				right_ix = sw_lrint(right_x * 65536.0f);
+				right_istep = sw_lrint(right_slope * 65536.0f);
+			}
+		}
+	}
+	++sw_stats.triangles;
+	++sw_stats.flex_triangles;
+	++sw_stats.bench_flex_tris_affine;
+}
 
 static __attribute__((noinline)) void span_raster_flex_opaque_affine(const flex_opaque_vertex_t a,
 	const flex_opaque_vertex_t b, const flex_opaque_vertex_t c, const sw_image_t *image)
@@ -6879,18 +7201,68 @@ void SW_RasterFlexEntity(const entity_t *entity, const sw_model_t *model, const 
 		front[axis] = front_lerp * frame->scale[axis] * scale;
 		back[axis] = back_lerp * old_frame->scale[axis] * scale;
 	}
+	unsigned used_seq = 0;
 	if (!entity_culled)
 	{
-		const int shade_row = (sw_lrint(entity->angles[1] * (SW_SHADEDOT_QUANT / (2.0f * (float)M_PI))) & (SW_SHADEDOT_QUANT - 1));
-		for (int vertex = 0; vertex < flex->render_num_xyz; ++vertex)
+		if (++sw_flex_vused_seq == 0)
 		{
-			for (int axis = 0; axis < 3; ++axis)
-				lerped[vertex][axis] = sw_byte2float[frame->vertices[vertex].v[axis]] * front[axis] +
-					sw_byte2float[old_frame->vertices[vertex].v[axis]] * back[axis] + move[axis];
-			const float current = r_avertexnormal_dots[shade_row][frame->vertices[vertex].lightnormalindex];
-			const float old = r_avertexnormal_dots[shade_row][old_frame->vertices[vertex].lightnormalindex];
-			intensities[vertex] = current * front_lerp + old * back_lerp;
+			memset(sw_flex_vused, 0, sizeof(sw_flex_vused));
+			sw_flex_vused_seq = 1;
 		}
+		used_seq = sw_flex_vused_seq;
+		const int shade_row = (sw_lrint(entity->angles[1] * (SW_SHADEDOT_QUANT / (2.0f * (float)M_PI))) & (SW_SHADEDOT_QUANT - 1));
+		const float *const shade_dots = r_avertexnormal_dots[shade_row];
+		const sw_flex_vertex_t *const fverts = frame->vertices;
+		const sw_flex_vertex_t *const overts = old_frame->vertices;
+		const float f0 = front[0], f1 = front[1], f2 = front[2];
+		const float m0 = move[0], m1 = move[1], m2 = move[2];
+		const qboolean no_back = (back_lerp == 0.0f);
+		const float b0 = back[0], b1 = back[1], b2 = back[2];
+		unsigned lerped_count = 0;
+		for (int mi = 0; mi < flex->header.num_mesh_nodes; ++mi)
+		{
+			const fmnodeinfo_t *nd = entity->fmnodeinfo != NULL ? &entity->fmnodeinfo[mi] : NULL;
+			if (nd != NULL && (nd->flags & FMNI_NO_DRAW))
+				continue;
+			const sw_flex_mesh_t *m = &flex->meshes[mi];
+			const int vc = m->vert_count;
+			const int *const vi = m->vert_indices;
+			if (no_back)
+			{
+				for (int k = 0; k < vc; ++k)
+				{
+					const int v = vi[k];
+					if (sw_flex_vused[v] == used_seq)
+						continue;
+					sw_flex_vused[v] = used_seq;
+					++lerped_count;
+					const sw_flex_vertex_t *fv = &fverts[v];
+					lerped[v][0] = sw_byte2float[fv->v[0]] * f0 + m0;
+					lerped[v][1] = sw_byte2float[fv->v[1]] * f1 + m1;
+					lerped[v][2] = sw_byte2float[fv->v[2]] * f2 + m2;
+					intensities[v] = shade_dots[fv->lightnormalindex];
+				}
+			}
+			else
+			{
+				for (int k = 0; k < vc; ++k)
+				{
+					const int v = vi[k];
+					if (sw_flex_vused[v] == used_seq)
+						continue;
+					sw_flex_vused[v] = used_seq;
+					++lerped_count;
+					const sw_flex_vertex_t *fv = &fverts[v];
+					const sw_flex_vertex_t *ov = &overts[v];
+					lerped[v][0] = sw_byte2float[fv->v[0]] * f0 + sw_byte2float[ov->v[0]] * b0 + m0;
+					lerped[v][1] = sw_byte2float[fv->v[1]] * f1 + sw_byte2float[ov->v[1]] * b1 + m1;
+					lerped[v][2] = sw_byte2float[fv->v[2]] * f2 + sw_byte2float[ov->v[2]] * b2 + m2;
+					intensities[v] = shade_dots[fv->lightnormalindex] * front_lerp +
+						shade_dots[ov->lightnormalindex] * back_lerp;
+				}
+			}
+		}
+		sw_stats.bench_flex_vertex_lerps += lerped_count;
 	}
 	Placement_t current_joints[SW_MAX_FLEX_JOINTS];
 	matrix3_t current_rotations[SW_MAX_FLEX_JOINTS];
@@ -6904,10 +7276,8 @@ void SW_RasterFlexEntity(const entity_t *entity, const sw_model_t *model, const 
 		have_rotations = make_flex_rotations(entity, flex->num_clusters, current_joints,
 			current_rotations, current_joint_indices);
 		if (have_rotations && !entity_culled)
-			rotate_flex_clusters(flex, current_joints, current_rotations, lerped);
+			rotate_flex_clusters(flex, current_joints, current_rotations, lerped, used_seq);
 	}
-	if (!entity_culled)
-		sw_stats.bench_flex_vertex_lerps += (unsigned)flex->render_num_xyz;
 	sw_stats.bench_us_flex_prologue += (unsigned long long)(uclock() - prologue_start);
 	float cr = 0.0f, sr = 0.0f, cp = 0.0f, sp = 0.0f, cy = 0.0f, sy = 0.0f;
 	float ent_view_m[3][3];
@@ -6957,12 +7327,15 @@ void SW_RasterFlexEntity(const entity_t *entity, const sw_model_t *model, const 
 		{
 			if (!entity_culled)
 			{
-				rotate_flex_clusters(flex, swap_joints, swap_rotations, lerped);
+				rotate_flex_clusters(flex, swap_joints, swap_rotations, lerped, used_seq);
 				for (int vertex = 0; vertex < flex->cluster_counts[0]; ++vertex)
 				{
 					const int index = flex->cluster_vertices[0][vertex];
-					VectorSubtract(lerped[index], swap_joints[0].origin, lerped[index]);
-					VectorAdd(lerped[index], current_joints[0].origin, lerped[index]);
+					if (sw_flex_vused[index] == used_seq)
+					{
+						VectorSubtract(lerped[index], swap_joints[0].origin, lerped[index]);
+						VectorAdd(lerped[index], current_joints[0].origin, lerped[index]);
+					}
 				}
 			}
 		}
@@ -7064,12 +7437,12 @@ void SW_RasterFlexEntity(const entity_t *entity, const sw_model_t *model, const 
 	}
 	// Batch-project vertices used by drawn meshes only (skips FMNI_NO_DRAW limbs/weapons)
 	// with 5-bit clip/screen outcodes, pre-rounded screen coordinates, depth keys,
-	// and pre-quantized [0..512] vertex color factors.
+	// pre-quantized [0..512] vertex color factors, and whole-mesh-node outcode culling.
+	byte mesh_oc_all[64];
 	{
 		if (++sw_flex_bproj_seq == 0)
 		{
-			for (int i = 0; i < SW_MAX_FLEX_VERTS; ++i)
-				sw_flex_bproj[i].seq = 0;
+			memset(sw_flex_bproj_seq_arr, 0, sizeof(sw_flex_bproj_seq_arr));
 			sw_flex_bproj_seq = 1;
 		}
 		const unsigned seq = sw_flex_bproj_seq;
@@ -7091,53 +7464,58 @@ void SW_RasterFlexEntity(const entity_t *entity, const sw_model_t *model, const 
 			const sw_flex_mesh_t *m = &flex->meshes[mi];
 			const int vc = m->vert_count;
 			const int *vi = m->vert_indices;
+			byte oc_all = vc > 0 ? 0xFF : 0;
 			for (int k = 0; k < vc; ++k)
 			{
 				const int v = vi[k];
 				sw_flex_bproj_t *bp = &sw_flex_bproj[v];
-				if (bp->seq == seq)
-					continue;
-				bp->seq = seq;
-				const float lx = lerped[v][0], ly = lerped[v][1], lz = lerped[v][2];
-				const float vz = m20 * lx + m21 * ly + m22 * lz + t2;
-				if (vz < SW_NEAR_CLIP)
+				if (sw_flex_bproj_seq_arr[v] != seq)
 				{
-					bp->outcode = 16;
-					bp->inverse_z = 0.0f;
-				}
-				else
-				{
-					const float vx = m00 * lx + m01 * ly + m02 * lz + t0;
-					const float vy = m10 * lx + m11 * ly + m12 * lz + t1;
-					const float inv_z = 1.0f / vz;
-					const float sx = cx + vx * projection_x * inv_z;
-					const float sy = cy - vy * projection_y * inv_z;
-					bp->x = sx;
-					bp->y = sy;
-					bp->inverse_z = inv_z;
-					bp->ix = sw_lrint(sx);
-					bp->iy = sw_lrint(sy);
-					bp->depth_key = sw_depth_key(inv_z);
-					byte oc = 0;
-					if (sx < 0.0f) oc |= 1;
-					else if (sx >= fw) oc |= 2;
-					if (sy < 0.0f) oc |= 4;
-					else if (sy >= fh) oc |= 8;
-					bp->outcode = oc;
-					if (flex_opaque_ok)
+					sw_flex_bproj_seq_arr[v] = seq;
+					const float lx = lerped[v][0], ly = lerped[v][1], lz = lerped[v][2];
+					const float vz = m20 * lx + m21 * ly + m22 * lz + t2;
+					if (vz < SW_NEAR_CLIP)
 					{
-						const float intensity = fullbright ? 1.0f : intensities[v];
-						if (entity_clut_on)
-							bp->ilvl = (byte)ClampI(sw_lrint(intensity * clut_lvl_scale), 0, clut_max_lvl);
-						else
+						bp->outcode = 16;
+						bp->inverse_z = 0.0f;
+					}
+					else
+					{
+						const float vx = m00 * lx + m01 * ly + m02 * lz + t0;
+						const float vy = m10 * lx + m11 * ly + m12 * lz + t1;
+						const float inv_z = 1.0f / vz;
+						const float sx = cx + vx * projection_x * inv_z;
+						const float sy = cy - vy * projection_y * inv_z;
+						bp->x = sx;
+						bp->y = sy;
+						bp->inverse_z = inv_z;
+						bp->ix = sw_lrint(sx);
+						bp->iy = sw_lrint(sy);
+						bp->depth_key = sw_depth_key(inv_z);
+						byte oc = 0;
+						if (sx < 0.0f) oc |= 1;
+						else if (sx >= fw) oc |= 2;
+						if (sy < 0.0f) oc |= 4;
+						else if (sy >= fh) oc |= 8;
+						bp->outcode = oc;
+						if (flex_opaque_ok)
 						{
-							bp->cr = (short)ClampI(sw_lrint(bl_r256 * intensity), 0, 512);
-							bp->cg = (short)ClampI(sw_lrint(bl_g256 * intensity), 0, 512);
-							bp->cb = (short)ClampI(sw_lrint(bl_b256 * intensity), 0, 512);
+							const float intensity = fullbright ? 1.0f : intensities[v];
+							if (entity_clut_on)
+								bp->ilvl = (byte)ClampI(sw_lrint(intensity * clut_lvl_scale), 0, clut_max_lvl);
+							else
+							{
+								bp->cr = (short)ClampI(sw_lrint(bl_r256 * intensity), 0, 512);
+								bp->cg = (short)ClampI(sw_lrint(bl_g256 * intensity), 0, 512);
+								bp->cb = (short)ClampI(sw_lrint(bl_b256 * intensity), 0, 512);
+							}
 						}
 					}
 				}
+				oc_all &= bp->outcode;
 			}
+			if (mi < 64)
+				mesh_oc_all[mi] = oc_all;
 		}
 	}
 	static cvar_t *sw_wind;
@@ -7160,6 +7538,15 @@ void SW_RasterFlexEntity(const entity_t *entity, const sw_model_t *model, const 
 				node != NULL ? (int)(node->flags & FMNI_USE_COLOR) : 0);
 		if (node != NULL && (node->flags & FMNI_NO_DRAW))
 			continue;
+		if (mesh_index < 64 && mesh_oc_all[mesh_index] != 0)
+		{
+			const int ntris = flex->meshes[mesh_index].num_tris;
+			if (mesh_oc_all[mesh_index] & 16)
+				sw_stats.bench_flex_tris_behind += (unsigned)ntris;
+			else
+				sw_stats.bench_flex_tris_bbox += (unsigned)ntris;
+			continue;
+		}
 		sw_image_t *skin = base_skin;
 		if (node != NULL && (node->flags & FMNI_USE_SKIN) && node->skin >= 0 && node->skin < flex->header.num_skins)
 		{
@@ -7224,15 +7611,12 @@ void SW_RasterFlexEntity(const entity_t *entity, const sw_model_t *model, const 
 			const byte o_any = o0 | o1 | o2;
 			if ((o_any & 16) == 0)
 			{
-				if (wind_enabled)
+				const float area2 = (p1->x - p0->x) * (p2->y - p0->y) -
+					(p2->x - p0->x) * (p1->y - p0->y);
+				if (wind_enabled && area2 <= 0.0f)
 				{
-					const float area2 = (p1->x - p0->x) * (p2->y - p0->y) -
-						(p2->x - p0->x) * (p1->y - p0->y);
-					if (area2 <= 0.0f)
-					{
-						++sw_stats.bench_flex_tris_wind;
-						continue;
-					}
+					++sw_stats.bench_flex_tris_wind;
+					continue;
 				}
 				sw_bench_tri_category = 1;
 				++sw_stats.bench_flex_tris;
@@ -7244,16 +7628,25 @@ void SW_RasterFlexEntity(const entity_t *entity, const sw_model_t *model, const 
 					}
 					else if (affine_on)
 					{
-						const flex_opaque_vertex_t c0 = { p0->x, p0->y, p0->inverse_z,
-							rt->st[0][0] * skin_fw, rt->st[0][1] * skin_fh,
-							fullbright ? 1.0f : intensities[v0] };
-						const flex_opaque_vertex_t c1 = { p1->x, p1->y, p1->inverse_z,
-							rt->st[1][0] * skin_fw, rt->st[1][1] * skin_fh,
-							fullbright ? 1.0f : intensities[v1] };
-						const flex_opaque_vertex_t c2 = { p2->x, p2->y, p2->inverse_z,
-							rt->st[2][0] * skin_fw, rt->st[2][1] * skin_fh,
-							fullbright ? 1.0f : intensities[v2] };
-						span_raster_flex_opaque_affine(c0, c1, c2, skin);
+						const float i0 = fullbright ? 1.0f : intensities[v0];
+						const float i1 = fullbright ? 1.0f : intensities[v1];
+						const float i2 = fullbright ? 1.0f : intensities[v2];
+						const float i_min = min(i0, min(i1, i2));
+						const float i_max = max(i0, max(i1, i2));
+						if (!sw_clut_frame && (i_max - i_min) < 0.45f)
+						{
+							span_raster_flex_flat_affine(p0, p1, p2, rt->st, (i0 + i1 + i2) * (1.0f / 3.0f), area2, skin);
+						}
+						else
+						{
+							const flex_opaque_vertex_t c0 = { p0->x, p0->y, p0->inverse_z,
+								rt->st[0][0] * skin_fw, rt->st[0][1] * skin_fh, i0 };
+							const flex_opaque_vertex_t c1 = { p1->x, p1->y, p1->inverse_z,
+								rt->st[1][0] * skin_fw, rt->st[1][1] * skin_fh, i1 };
+							const flex_opaque_vertex_t c2 = { p2->x, p2->y, p2->inverse_z,
+								rt->st[2][0] * skin_fw, rt->st[2][1] * skin_fh, i2 };
+							span_raster_flex_opaque_affine(c0, c1, c2, skin);
+						}
 						++sw_stats.bench_flex_tris_fast;
 					}
 					else
