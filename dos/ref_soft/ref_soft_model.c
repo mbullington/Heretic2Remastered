@@ -395,8 +395,13 @@ static void bake_face_packets(sw_bsp_t *bsp)
 			continue;
 		const texinfo_t *texture = &bsp->texinfo[texinfo_index];
 		float *verts = malloc((size_t)edge_count * 5u * sizeof(*verts));
-		if (verts == NULL)
+		ushort *vidx = malloc((size_t)edge_count * sizeof(*vidx));
+		if (verts == NULL || vidx == NULL)
+		{
+			free(verts);
+			free(vidx);
 			continue;
+		}
 		float minimum_s = FLT_MAX;
 		float minimum_t = FLT_MAX;
 		float maximum_s = -FLT_MAX;
@@ -422,6 +427,7 @@ static void bake_face_packets(sw_bsp_t *bsp)
 				bad = true;
 				break;
 			}
+			vidx[i] = (ushort)vertex_index;
 			float local[3];
 			for (int axis = 0; axis < 3; ++axis)
 				local[axis] = LittleFloat(bsp->vertices[vertex_index].point[axis]);
@@ -445,6 +451,7 @@ static void bake_face_packets(sw_bsp_t *bsp)
 		if (bad)
 		{
 			free(verts);
+			free(vidx);
 			continue;
 		}
 		minimum_s = floorf(minimum_s / 16.0f) * 16.0f;
@@ -456,6 +463,7 @@ static void bake_face_packets(sw_bsp_t *bsp)
 			light_width_value > 4096.0f || light_height_value > 4096.0f)
 		{
 			free(verts);
+			free(vidx);
 			continue;
 		}
 		packet->light_min_s = minimum_s;
@@ -464,6 +472,7 @@ static void bake_face_packets(sw_bsp_t *bsp)
 		packet->light_height = (int)light_height_value;
 		packet->num_verts = edge_count;
 		packet->verts = verts;
+		packet->vert_indices = vidx;
 		// bounding sphere (cheap culling of hole-repair and frustum tests)
 		{
 			float c[3] = { 0.0f, 0.0f, 0.0f };
@@ -527,7 +536,10 @@ static void free_bsp(sw_bsp_t *bsp)
 	if (bsp->packets != NULL)
 	{
 		for (int i = 0; i < bsp->num_faces; ++i)
+		{
 			free(bsp->packets[i].verts);
+			free(bsp->packets[i].vert_indices);
+		}
 		free(bsp->packets);
 	}
 	free(bsp->node_spheres);

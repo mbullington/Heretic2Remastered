@@ -82,6 +82,7 @@ typedef struct sw_face_packet_s {
 	float center[3];  // local-space bounds: sphere center + radius
 	float radius;
 	float *verts;     // num_verts * 5: local x, y, z, base_s, base_t
+	ushort *vert_indices; // num_verts: indices into bsp->vertices for shared transform cache
 } sw_face_packet_t;
 
 typedef struct sw_bsp_s {
