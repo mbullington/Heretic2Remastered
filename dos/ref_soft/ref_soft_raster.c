@@ -878,9 +878,16 @@ static sw_surf_entry_t *sw_get_face_surface(const int face_index, const int mip,
 	while ((1 << shift) < surf_w && shift < 8)
 		++shift;
 	const int stride = 1 << shift;
-	uint16_t *pixels = sw_surfcache_alloc((size_t)surf_h * (size_t)stride * sizeof(uint16_t));
-	if (pixels == NULL)
-		return NULL;
+	uint16_t *pixels = NULL;
+	if (entry->cache_gen == sw_surfcache_gen && entry->pixels != NULL &&
+		entry->surf_w == surf_w && entry->surf_h == surf_h && entry->stride_shift == (byte)shift)
+		pixels = entry->pixels;
+	else
+	{
+		pixels = sw_surfcache_alloc((size_t)surf_h * (size_t)stride * sizeof(uint16_t));
+		if (pixels == NULL)
+			return NULL;
+	}
 	if (!sw_shade_ready)
 		sw_shade_init();
 	sw_world_shade_image = image;
@@ -897,6 +904,8 @@ static sw_surf_entry_t *sw_get_face_surface(const int face_index, const int mip,
 	if (cell_sz >= 8)
 	{
 		const int w_quads = cell_sz >> 2;
+		uint32_t prev_qlight = 0xFFFFFFFFu;
+		const uint16_t *shade_row = NULL;
 		for (int ct = 0; ct < light_height; ++ct)
 		{
 			const uint32_t *const lrow = light_cache + (ct + 1) * light_stride + 1;
@@ -907,7 +916,12 @@ static sw_surf_entry_t *sw_get_face_surface(const int face_index, const int mip,
 			const int h2 = cell_sz - h1;
 			for (int cs = 0; cs < light_width; ++cs)
 			{
-				const uint16_t *const shade_row = sw_world_shade_row(lrow[cs]);
+				const uint32_t qlight = lrow[cs] & ~((3u << 20) | (3u << 10) | 3u);
+				if (qlight != prev_qlight)
+				{
+					prev_qlight = qlight;
+					shade_row = sw_world_shade_row(qlight);
+				}
 				const int dst_x0 = cs * cell_sz;
 				const int tx0 = base_tx + dst_x0;
 				const int tx_start = tx0 & mmask_w;
@@ -1700,13 +1714,15 @@ typedef char sw_world_surf_ctx_dw_check[offsetof(sw_world_surf_ctx_t, depth_writ
 
 static sw_world_surf_ctx_t sw_world_surf_ctx;
 extern void sw_world_paint_surf_block_pmmx(void);
+extern void sw_world_paint_surf_empty_pmmx(void);
+extern void sw_world_paint_surf_empty_constz_pmmx(void);
 extern void sw_world_paint_surf_zrun_pmmx(void);
-extern byte *sw_world_surf_shift_sites[6];
-extern uint32_t *sw_world_surf_ptr_sites[6];
+extern byte *sw_world_surf_shift_sites[16];
+extern uint32_t *sw_world_surf_ptr_sites[16];
 
 __asm__(
 	".intel_syntax noprefix\n"
-	".align 16\n"
+	".p2align 4\n"
 	".globl _sw_world_paint_surf_block_pmmx\n"
 	"_sw_world_paint_surf_block_pmmx:\n"
 	"push ebp\n"
@@ -1956,7 +1972,7 @@ __asm__(
 	"pop ebx\n"
 	"pop ebp\n"
 	"ret\n"
-	".align 16\n"
+	".p2align 4\n"
 	".globl _sw_world_paint_surf_zrun_pmmx\n"
 	"_sw_world_paint_surf_zrun_pmmx:\n"
 	"push ebp\n"
@@ -1993,14 +2009,189 @@ __asm__(
 	"pop ebx\n"
 	"pop ebp\n"
 	"ret\n"
+	".p2align 4\n"
+	".globl _sw_world_paint_surf_empty_pmmx\n"
+	"_sw_world_paint_surf_empty_pmmx:\n"
+	"push ebp\n"
+	"push ebx\n"
+	"push esi\n"
+	"push edi\n"
+	"mov edi, DWORD PTR [_sw_world_surf_ctx+0]\n"
+	"mov esi, DWORD PTR [_sw_world_surf_ctx+4]\n"
+	"mov ecx, DWORD PTR [_sw_world_surf_ctx+20]\n"
+	"mov eax, DWORD PTR [_sw_world_surf_ctx+24]\n"
+	"mov ebp, DWORD PTR [_sw_world_surf_ctx+36]\n"
+	"sub DWORD PTR [_sw_world_surf_ctx+12], 4\n"
+	"jl sw_sfe_tail_entry\n"
+	"sw_sfe_px4:\n"
+	"mov edx, eax\n"
+	"shr edx, 24\n"
+	".byte 0x0f, 0xa4, 0xca\n"
+	".Lsw_sf_sh6: .byte 0x08\n"
+	".byte 0x66, 0x8b, 0x1c, 0x55\n"
+	".Lsw_sf_ptr6: .long 0x12345678\n"
+	"mov WORD PTR [edi+0], bx\n"
+	"mov DWORD PTR [esi+0], ebp\n"
+	"add ecx, DWORD PTR [_sw_world_surf_ctx+28]\n"
+	"add eax, DWORD PTR [_sw_world_surf_ctx+32]\n"
+	"add ebp, DWORD PTR [_sw_world_surf_ctx+40]\n"
+	"mov edx, eax\n"
+	"shr edx, 24\n"
+	".byte 0x0f, 0xa4, 0xca\n"
+	".Lsw_sf_sh7: .byte 0x08\n"
+	".byte 0x66, 0x8b, 0x1c, 0x55\n"
+	".Lsw_sf_ptr7: .long 0x12345678\n"
+	"mov WORD PTR [edi+2], bx\n"
+	"mov DWORD PTR [esi+4], ebp\n"
+	"add ecx, DWORD PTR [_sw_world_surf_ctx+28]\n"
+	"add eax, DWORD PTR [_sw_world_surf_ctx+32]\n"
+	"add ebp, DWORD PTR [_sw_world_surf_ctx+40]\n"
+	"mov edx, eax\n"
+	"shr edx, 24\n"
+	".byte 0x0f, 0xa4, 0xca\n"
+	".Lsw_sf_sh8: .byte 0x08\n"
+	".byte 0x66, 0x8b, 0x1c, 0x55\n"
+	".Lsw_sf_ptr8: .long 0x12345678\n"
+	"mov WORD PTR [edi+4], bx\n"
+	"mov DWORD PTR [esi+8], ebp\n"
+	"add ecx, DWORD PTR [_sw_world_surf_ctx+28]\n"
+	"add eax, DWORD PTR [_sw_world_surf_ctx+32]\n"
+	"add ebp, DWORD PTR [_sw_world_surf_ctx+40]\n"
+	"mov edx, eax\n"
+	"shr edx, 24\n"
+	".byte 0x0f, 0xa4, 0xca\n"
+	".Lsw_sf_sh9: .byte 0x08\n"
+	".byte 0x66, 0x8b, 0x1c, 0x55\n"
+	".Lsw_sf_ptr9: .long 0x12345678\n"
+	"mov WORD PTR [edi+6], bx\n"
+	"mov DWORD PTR [esi+12], ebp\n"
+	"add ecx, DWORD PTR [_sw_world_surf_ctx+28]\n"
+	"add eax, DWORD PTR [_sw_world_surf_ctx+32]\n"
+	"add ebp, DWORD PTR [_sw_world_surf_ctx+40]\n"
+	"add edi, 8\n"
+	"add esi, 16\n"
+	"sub DWORD PTR [_sw_world_surf_ctx+12], 4\n"
+	"jge sw_sfe_px4\n"
+	"sw_sfe_tail_entry:\n"
+	"add DWORD PTR [_sw_world_surf_ctx+12], 4\n"
+	"jz sw_sfe_done\n"
+	"sw_sfe_tail:\n"
+	"mov edx, eax\n"
+	"shr edx, 24\n"
+	".byte 0x0f, 0xa4, 0xca\n"
+	".Lsw_sf_sh10: .byte 0x08\n"
+	".byte 0x66, 0x8b, 0x1c, 0x55\n"
+	".Lsw_sf_ptr10: .long 0x12345678\n"
+	"mov WORD PTR [edi], bx\n"
+	"mov DWORD PTR [esi], ebp\n"
+	"add ecx, DWORD PTR [_sw_world_surf_ctx+28]\n"
+	"add eax, DWORD PTR [_sw_world_surf_ctx+32]\n"
+	"add ebp, DWORD PTR [_sw_world_surf_ctx+40]\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec DWORD PTR [_sw_world_surf_ctx+12]\n"
+	"jnz sw_sfe_tail\n"
+	"sw_sfe_done:\n"
+	"pop edi\n"
+	"pop esi\n"
+	"pop ebx\n"
+	"pop ebp\n"
+	"ret\n"
+	".p2align 4\n"
+	".globl _sw_world_paint_surf_empty_constz_pmmx\n"
+	"_sw_world_paint_surf_empty_constz_pmmx:\n"
+	"push ebp\n"
+	"push ebx\n"
+	"push esi\n"
+	"push edi\n"
+	"mov edi, DWORD PTR [_sw_world_surf_ctx+0]\n"
+	"mov esi, DWORD PTR [_sw_world_surf_ctx+4]\n"
+	"mov ecx, DWORD PTR [_sw_world_surf_ctx+20]\n"
+	"mov eax, DWORD PTR [_sw_world_surf_ctx+24]\n"
+	"mov ebp, DWORD PTR [_sw_world_surf_ctx+36]\n"
+	"sub DWORD PTR [_sw_world_surf_ctx+12], 4\n"
+	"jl sw_sfec_tail_entry\n"
+	"sw_sfec_px4:\n"
+	"mov edx, eax\n"
+	"shr edx, 24\n"
+	".byte 0x0f, 0xa4, 0xca\n"
+	".Lsw_sf_sh11: .byte 0x08\n"
+	".byte 0x66, 0x8b, 0x1c, 0x55\n"
+	".Lsw_sf_ptr11: .long 0x12345678\n"
+	"mov WORD PTR [edi+0], bx\n"
+	"mov DWORD PTR [esi+0], ebp\n"
+	"add ecx, DWORD PTR [_sw_world_surf_ctx+28]\n"
+	"add eax, DWORD PTR [_sw_world_surf_ctx+32]\n"
+	"mov edx, eax\n"
+	"shr edx, 24\n"
+	".byte 0x0f, 0xa4, 0xca\n"
+	".Lsw_sf_sh12: .byte 0x08\n"
+	".byte 0x66, 0x8b, 0x1c, 0x55\n"
+	".Lsw_sf_ptr12: .long 0x12345678\n"
+	"mov WORD PTR [edi+2], bx\n"
+	"mov DWORD PTR [esi+4], ebp\n"
+	"add ecx, DWORD PTR [_sw_world_surf_ctx+28]\n"
+	"add eax, DWORD PTR [_sw_world_surf_ctx+32]\n"
+	"mov edx, eax\n"
+	"shr edx, 24\n"
+	".byte 0x0f, 0xa4, 0xca\n"
+	".Lsw_sf_sh13: .byte 0x08\n"
+	".byte 0x66, 0x8b, 0x1c, 0x55\n"
+	".Lsw_sf_ptr13: .long 0x12345678\n"
+	"mov WORD PTR [edi+4], bx\n"
+	"mov DWORD PTR [esi+8], ebp\n"
+	"add ecx, DWORD PTR [_sw_world_surf_ctx+28]\n"
+	"add eax, DWORD PTR [_sw_world_surf_ctx+32]\n"
+	"mov edx, eax\n"
+	"shr edx, 24\n"
+	".byte 0x0f, 0xa4, 0xca\n"
+	".Lsw_sf_sh14: .byte 0x08\n"
+	".byte 0x66, 0x8b, 0x1c, 0x55\n"
+	".Lsw_sf_ptr14: .long 0x12345678\n"
+	"mov WORD PTR [edi+6], bx\n"
+	"mov DWORD PTR [esi+12], ebp\n"
+	"add ecx, DWORD PTR [_sw_world_surf_ctx+28]\n"
+	"add eax, DWORD PTR [_sw_world_surf_ctx+32]\n"
+	"add edi, 8\n"
+	"add esi, 16\n"
+	"sub DWORD PTR [_sw_world_surf_ctx+12], 4\n"
+	"jge sw_sfec_px4\n"
+	"sw_sfec_tail_entry:\n"
+	"add DWORD PTR [_sw_world_surf_ctx+12], 4\n"
+	"jz sw_sfec_done\n"
+	"sw_sfec_tail:\n"
+	"mov edx, eax\n"
+	"shr edx, 24\n"
+	".byte 0x0f, 0xa4, 0xca\n"
+	".Lsw_sf_sh15: .byte 0x08\n"
+	".byte 0x66, 0x8b, 0x1c, 0x55\n"
+	".Lsw_sf_ptr15: .long 0x12345678\n"
+	"mov WORD PTR [edi], bx\n"
+	"mov DWORD PTR [esi], ebp\n"
+	"add ecx, DWORD PTR [_sw_world_surf_ctx+28]\n"
+	"add eax, DWORD PTR [_sw_world_surf_ctx+32]\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec DWORD PTR [_sw_world_surf_ctx+12]\n"
+	"jnz sw_sfec_tail\n"
+	"sw_sfec_done:\n"
+	"pop edi\n"
+	"pop esi\n"
+	"pop ebx\n"
+	"pop ebp\n"
+	"ret\n"
 	".data\n"
-	".align 4\n"
+	".p2align 2\n"
 	".globl _sw_world_surf_shift_sites\n"
 	"_sw_world_surf_shift_sites:\n"
 	".long .Lsw_sf_sh0, .Lsw_sf_sh1, .Lsw_sf_sh2, .Lsw_sf_sh3, .Lsw_sf_sh4, .Lsw_sf_sh5\n"
+	".long .Lsw_sf_sh6, .Lsw_sf_sh7, .Lsw_sf_sh8, .Lsw_sf_sh9, .Lsw_sf_sh10\n"
+	".long .Lsw_sf_sh11, .Lsw_sf_sh12, .Lsw_sf_sh13, .Lsw_sf_sh14, .Lsw_sf_sh15\n"
 	".globl _sw_world_surf_ptr_sites\n"
 	"_sw_world_surf_ptr_sites:\n"
 	".long .Lsw_sf_ptr0, .Lsw_sf_ptr1, .Lsw_sf_ptr2, .Lsw_sf_ptr3, .Lsw_sf_ptr4, .Lsw_sf_ptr5\n"
+	".long .Lsw_sf_ptr6, .Lsw_sf_ptr7, .Lsw_sf_ptr8, .Lsw_sf_ptr9, .Lsw_sf_ptr10\n"
+	".long .Lsw_sf_ptr11, .Lsw_sf_ptr12, .Lsw_sf_ptr13, .Lsw_sf_ptr14, .Lsw_sf_ptr15\n"
 	".text\n"
 	".att_syntax prefix\n");
 
@@ -2010,7 +2201,7 @@ static void sw_world_patch_surface(const uint16_t *pixels, const byte stride_shi
 	static byte patched_shift;
 	if (patched_surf == pixels && patched_shift == stride_shift)
 		return;
-	for (int i = 0; i < 6; ++i)
+	for (int i = 0; i < 16; ++i)
 	{
 		*(volatile byte *)sw_world_surf_shift_sites[i] = stride_shift;
 		*(volatile uint32_t *)sw_world_surf_ptr_sites[i] = (uint32_t)(uintptr_t)pixels;
@@ -2028,23 +2219,24 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 	const float gradient_w_x, const float gradient_w_y,
 	const int scan_first, const int scan_last, const int top, const int bottom)
 {
-	static const float sw_mip_scales[4] = { 1.0f, 0.5f, 0.25f, 0.125f };
+	static const float sw_mip_scales_fp[4] = { 65536.0f, 32768.0f, 16384.0f, 8192.0f };
 	const int face_ikey_step = sw_lrint(gradient_w_x * SW_DEPTH_SCALE);
 	sw_world_surf_ctx.ikey_step = face_ikey_step;
 
-	const float mip_scale = sw_mip_scales[surf_mip & 3];
-	const float s_v0_uz = (v0->s_over_z - texture_min_s * v0->inverse_z) * mip_scale;
-	const float s_guz_x = (gradient_uz_x - texture_min_s * gradient_w_x) * mip_scale;
-	const float s_guz_y = (gradient_uz_y - texture_min_s * gradient_w_y) * mip_scale;
-	const float s_v0_vz = (v0->t_over_z - texture_min_t * v0->inverse_z) * mip_scale;
-	const float s_gvz_x = (gradient_vz_x - texture_min_t * gradient_w_x) * mip_scale;
-	const float s_gvz_y = (gradient_vz_y - texture_min_t * gradient_w_y) * mip_scale;
+	const float mip_scale_fp = sw_mip_scales_fp[surf_mip & 3];
+	const float s_v0_uz = (v0->s_over_z - texture_min_s * v0->inverse_z) * mip_scale_fp;
+	const float s_guz_x = (gradient_uz_x - texture_min_s * gradient_w_x) * mip_scale_fp;
+	const float s_guz_y = (gradient_uz_y - texture_min_s * gradient_w_y) * mip_scale_fp;
+	const float s_v0_vz = (v0->t_over_z - texture_min_t * v0->inverse_z) * mip_scale_fp;
+	const float s_gvz_x = (gradient_vz_x - texture_min_t * gradient_w_x) * mip_scale_fp;
+	const float s_gvz_y = (gradient_vz_y - texture_min_t * gradient_w_y) * mip_scale_fp;
 	const int max_u_fp = (surf->surf_w << 16) - 128;
 	const int max_v_fp = (surf->surf_h << 16) - 128;
 	const int u_lshift = (32 - (int)surf->stride_shift) - 16;
 	const float gw_abs = fabsf(gradient_w_x);
 	const float gwy_abs = fabsf(gradient_w_y);
 	const qboolean flat_z_face = gw_abs < 1e-7f;
+	const qboolean const_z_step = face_ikey_step == 0;
 	const qboolean ftb_mask = sw_world_ftb_mask_active;
 
 	int left_prev = top, left_cur = top;
@@ -2158,10 +2350,10 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 					const float v0_bot = v0_top + dv0_y_f * frows_m1;
 					const float u1_bot = u1_top + du1_y_f * frows_m1;
 					const float v1_bot = v1_top + dv1_y_f * frows_m1;
-					const int iu0_t = sw_lrint(u0_top * 65536.0f), iv0_t = sw_lrint(v0_top * 65536.0f);
-					const int iu1_t = sw_lrint(u1_top * 65536.0f), iv1_t = sw_lrint(v1_top * 65536.0f);
-					const int iu0_b = sw_lrint(u0_bot * 65536.0f), iv0_b = sw_lrint(v0_bot * 65536.0f);
-					const int iu1_b = sw_lrint(u1_bot * 65536.0f), iv1_b = sw_lrint(v1_bot * 65536.0f);
+					const int iu0_t = sw_lrint(u0_top), iv0_t = sw_lrint(v0_top);
+					const int iu1_t = sw_lrint(u1_top), iv1_t = sw_lrint(v1_top);
+					const int iu0_b = sw_lrint(u0_bot), iv0_b = sw_lrint(v0_bot);
+					const int iu1_b = sw_lrint(u1_bot), iv1_b = sw_lrint(v1_bot);
 					if (iu0_t < 128 || iu0_t > max_u_fp || iu1_t < 128 || iu1_t > max_u_fp ||
 						iv0_t < 128 || iv0_t > max_v_fp || iv1_t < 128 || iv1_t > max_v_fp ||
 						iu0_b < 128 || iu0_b > max_u_fp || iu1_b < 128 || iu1_b > max_u_fp ||
@@ -2170,15 +2362,15 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 						fast_ok = false;
 						break;
 					}
-					const float inv_blk = 65536.0f * SW_INV_WIDTH(block);
+					const float inv_blk = SW_INV_WIDTH(block);
 					b_x[num_blocks] = bx;
 					b_len[num_blocks] = block;
 					b_iu[num_blocks] = iu0_t;
 					b_iv[num_blocks] = iv0_t;
 					b_ius[num_blocks] = sw_lrint((u1_top - u0_top) * inv_blk);
 					b_ivs[num_blocks] = sw_lrint((v1_top - v0_top) * inv_blk);
-					b_duy[num_blocks] = sw_lrint(du0_y_f * 65536.0f);
-					b_dvy[num_blocks] = sw_lrint(dv0_y_f * 65536.0f);
+					b_duy[num_blocks] = sw_lrint(du0_y_f);
+					b_dvy[num_blocks] = sw_lrint(dv0_y_f);
 					b_diusy[num_blocks] = sw_lrint((du1_y_f - du0_y_f) * inv_blk);
 					b_divsy[num_blocks] = sw_lrint((dv1_y_f - dv0_y_f) * inv_blk);
 					b_ikey[num_blocks] = sw_depth_key(bw);
@@ -2197,17 +2389,46 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 					{
 						++sw_stats.bench_world_spans;
 						uint32_t *const cw = sw_covermask[y];
+						qboolean span_empty = false;
 						if (ftb_mask)
 						{
 							qboolean covered = false;
 							if (w0 == w1)
-								covered = (cw[w0] & m0) == m0;
-							else if ((cw[w0] & m0) == m0)
 							{
-								int wi = w0 + 1;
-								while (wi < w1 && cw[wi] == 0xFFFFFFFFu)
-									++wi;
-								covered = (wi == w1) && ((cw[w1] & m1) == m1);
+								const uint32_t bits = cw[w0] & m0;
+								if (bits == m0)
+									covered = true;
+								else if (bits == 0)
+								{
+									cw[w0] |= m0;
+									span_empty = true;
+								}
+							}
+							else
+							{
+								const uint32_t b0 = cw[w0] & m0;
+								const uint32_t b1 = cw[w1] & m1;
+								if (b0 == m0 && b1 == m1)
+								{
+									int wi = w0 + 1;
+									while (wi < w1 && cw[wi] == 0xFFFFFFFFu)
+										++wi;
+									covered = (wi == w1);
+								}
+								else if (b0 == 0 && b1 == 0)
+								{
+									int wi = w0 + 1;
+									while (wi < w1 && cw[wi] == 0)
+										++wi;
+									if (wi == w1)
+									{
+										cw[w0] |= m0;
+										for (int wi2 = w0 + 1; wi2 < w1; ++wi2)
+											cw[wi2] = 0xFFFFFFFFu;
+										cw[w1] |= m1;
+										span_empty = true;
+									}
+								}
 							}
 							if (covered)
 							{
@@ -2231,20 +2452,35 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 							const int rlen = b_len[bi];
 							sw_world_surf_ctx.fb = fb_row + rx;
 							sw_world_surf_ctx.zb = zb_row + rx;
-							sw_world_surf_ctx.cw = cw + (rx >> 5);
 							sw_world_surf_ctx.n = rlen;
-							sw_world_surf_ctx.x0_shift = rx & 31;
 							sw_world_surf_ctx.iu = (uint32_t)b_iu[bi] << u_lshift;
 							sw_world_surf_ctx.iv = (uint32_t)b_iv[bi] << 8;
 							sw_world_surf_ctx.iu_step = (int)((uint32_t)b_ius[bi] << u_lshift);
 							sw_world_surf_ctx.iv_step = (int)((uint32_t)b_ivs[bi] << 8);
 							sw_world_surf_ctx.ikey = b_ikey[bi];
-							sw_world_surf_ctx.depth_writes = 0;
-							if (ftb_mask)
+							unsigned blk_writes;
+							if (span_empty)
+							{
+								if (const_z_step)
+									sw_world_paint_surf_empty_constz_pmmx();
+								else
+									sw_world_paint_surf_empty_pmmx();
+								blk_writes = (unsigned)rlen;
+							}
+							else if (ftb_mask)
+							{
+								sw_world_surf_ctx.cw = cw + (rx >> 5);
+								sw_world_surf_ctx.x0_shift = rx & 31;
+								sw_world_surf_ctx.depth_writes = 0;
 								sw_world_paint_surf_block_pmmx();
+								blk_writes = sw_world_surf_ctx.depth_writes;
+							}
 							else
+							{
+								sw_world_surf_ctx.depth_writes = 0;
 								sw_world_paint_surf_zrun_pmmx();
-							const unsigned blk_writes = sw_world_surf_ctx.depth_writes;
+								blk_writes = sw_world_surf_ctx.depth_writes;
+							}
 							sw_stats.depth_writes += blk_writes;
 							sw_stats.bench_world_zaccepted += blk_writes;
 							sw_stats.bench_world_zreject += (unsigned)rlen - blk_writes;
@@ -2290,28 +2526,41 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 
 			const int span_len = xb - xa + 1;
 			uint32_t *const cw = sw_covermask[y];
+			qboolean span_empty = false;
+			int w0 = 0, w1 = 0;
+			uint32_t m0 = 0, m1 = 0;
 			if (ftb_mask)
 			{
-				const int w0 = xa >> 5, w1 = xb >> 5;
+				w0 = xa >> 5; w1 = xb >> 5;
 				qboolean covered = false;
 				if (w0 == w1)
 				{
-					const uint32_t mask = (~sw_lowmask_tab[xa & 31]) & sw_lowmask_tab[(xb & 31) + 1];
-					covered = (cw[w0] & mask) == mask;
+					m0 = (~sw_lowmask_tab[xa & 31]) & sw_lowmask_tab[(xb & 31) + 1];
+					const uint32_t bits = cw[w0] & m0;
+					if (bits == m0)
+						covered = true;
+					else if (bits == 0)
+						span_empty = true;
 				}
 				else
 				{
-					const uint32_t m0 = ~sw_lowmask_tab[xa & 31];
-					if ((cw[w0] & m0) == m0)
+					m0 = ~sw_lowmask_tab[xa & 31];
+					m1 = sw_lowmask_tab[(xb & 31) + 1];
+					const uint32_t b0 = cw[w0] & m0;
+					const uint32_t b1 = cw[w1] & m1;
+					if (b0 == m0 && b1 == m1)
 					{
 						int wi = w0 + 1;
 						while (wi < w1 && cw[wi] == 0xFFFFFFFFu)
 							++wi;
-						if (wi == w1)
-						{
-							const uint32_t m1 = sw_lowmask_tab[(xb & 31) + 1];
-							covered = (cw[w1] & m1) == m1;
-						}
+						covered = (wi == w1);
+					}
+					else if (b0 == 0 && b1 == 0)
+					{
+						int wi = w0 + 1;
+						while (wi < w1 && cw[wi] == 0)
+							++wi;
+						span_empty = (wi == w1);
 					}
 				}
 				if (covered)
@@ -2327,6 +2576,18 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 			float w = flat_z_face ? base_w : (base_w + gradient_w_x * fxa);
 			if (w <= 0.0f)
 				return;
+			if (span_empty)
+			{
+				if (w0 == w1)
+					cw[w0] |= m0;
+				else
+				{
+					cw[w0] |= m0;
+					for (int wi = w0 + 1; wi < w1; ++wi)
+						cw[wi] = 0xFFFFFFFFu;
+					cw[w1] |= m1;
+				}
+			}
 			float uz = base_uz + s_guz_x * fxa;
 			float vz = base_vz + s_gvz_x * fxa;
 			const float iz0 = 1.0f / w;
@@ -2339,10 +2600,10 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 			{
 				const float dsu = flat_z_face ? (s_guz_x * iz0) : ((s_guz_x - su0_f * gradient_w_x) * iz0);
 				const float dsv = flat_z_face ? (s_gvz_x * iz0) : ((s_gvz_x - sv0_f * gradient_w_x) * iz0);
-				const int iu0 = sw_lrint(su0_f * 65536.0f);
-				const int iv0 = sw_lrint(sv0_f * 65536.0f);
-				const int diu = sw_lrint(dsu * 65536.0f);
-				const int div = sw_lrint(dsv * 65536.0f);
+				const int iu0 = sw_lrint(su0_f);
+				const int iv0 = sw_lrint(sv0_f);
+				const int diu = sw_lrint(dsu);
+				const int div = sw_lrint(dsv);
 				const int iu_end = iu0 + diu * (span_len - 1);
 				const int iv_end = iv0 + div * (span_len - 1);
 				if ((unsigned)iu0 <= (unsigned)max_u_fp && (unsigned)iu_end <= (unsigned)max_u_fp &&
@@ -2351,20 +2612,35 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 					++sw_stats.bench_world_blocks;
 					sw_world_surf_ctx.fb = fb_row + xa;
 					sw_world_surf_ctx.zb = zb_row + xa;
-					sw_world_surf_ctx.cw = cw + (xa >> 5);
 					sw_world_surf_ctx.n = span_len;
-					sw_world_surf_ctx.x0_shift = xa & 31;
 					sw_world_surf_ctx.iu = (uint32_t)iu0 << u_lshift;
 					sw_world_surf_ctx.iv = (uint32_t)iv0 << 8;
 					sw_world_surf_ctx.iu_step = (int)((uint32_t)diu << u_lshift);
 					sw_world_surf_ctx.iv_step = (int)((uint32_t)div << 8);
 					sw_world_surf_ctx.ikey = sw_depth_key(w);
-					sw_world_surf_ctx.depth_writes = 0;
-					if (ftb_mask)
+					unsigned blk_writes;
+					if (span_empty)
+					{
+						if (const_z_step)
+							sw_world_paint_surf_empty_constz_pmmx();
+						else
+							sw_world_paint_surf_empty_pmmx();
+						blk_writes = (unsigned)span_len;
+					}
+					else if (ftb_mask)
+					{
+						sw_world_surf_ctx.cw = cw + (xa >> 5);
+						sw_world_surf_ctx.x0_shift = xa & 31;
+						sw_world_surf_ctx.depth_writes = 0;
 						sw_world_paint_surf_block_pmmx();
+						blk_writes = sw_world_surf_ctx.depth_writes;
+					}
 					else
+					{
+						sw_world_surf_ctx.depth_writes = 0;
 						sw_world_paint_surf_zrun_pmmx();
-					const unsigned blk_writes = sw_world_surf_ctx.depth_writes;
+						blk_writes = sw_world_surf_ctx.depth_writes;
+					}
 					sw_stats.depth_writes += blk_writes;
 					sw_stats.bench_world_zaccepted += blk_writes;
 					sw_stats.bench_world_zreject += (unsigned)span_len - blk_writes;
@@ -2374,10 +2650,10 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 				}
 			}
 
-			int iu0 = sw_lrint(su0_f * 65536.0f);
+			int iu0 = sw_lrint(su0_f);
 			if (iu0 < 128) iu0 = 128;
 			else if (iu0 > max_u_fp) iu0 = max_u_fp;
-			int iv0 = sw_lrint(sv0_f * 65536.0f);
+			int iv0 = sw_lrint(sv0_f);
 			if (iv0 < 128) iv0 = 128;
 			else if (iv0 > max_v_fp) iv0 = max_v_fp;
 
@@ -2394,29 +2670,49 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 				const float iz1 = 1.0f / (w_end > 1e-20f ? w_end : 1e-20f);
 				const float uz_next = uz + s_guz_x * fblock;
 				const float vz_next = vz + s_gvz_x * fblock;
-				int iu1 = sw_lrint(uz_next * iz1 * 65536.0f);
+				int iu1 = sw_lrint(uz_next * iz1);
 				if (iu1 < 128) iu1 = 128;
 				else if (iu1 > max_u_fp) iu1 = max_u_fp;
-				int iv1 = sw_lrint(vz_next * iz1 * 65536.0f);
+				int iv1 = sw_lrint(vz_next * iz1);
 				if (iv1 < 128) iv1 = 128;
 				else if (iv1 > max_v_fp) iv1 = max_v_fp;
-				const float inv_blk = SW_INV_WIDTH(block);
+				const int diu = block == SW_WORLD_SPAN_STEP
+					? ((iu1 - iu0) >> 7)
+					: sw_lrint((float)(iu1 - iu0) * SW_INV_WIDTH(block));
+				const int div = block == SW_WORLD_SPAN_STEP
+					? ((iv1 - iv0) >> 7)
+					: sw_lrint((float)(iv1 - iv0) * SW_INV_WIDTH(block));
 				sw_world_surf_ctx.fb = fb_row + x;
 				sw_world_surf_ctx.zb = zb_row + x;
-				sw_world_surf_ctx.cw = cw + (x >> 5);
 				sw_world_surf_ctx.n = block;
-				sw_world_surf_ctx.x0_shift = x & 31;
 				sw_world_surf_ctx.iu = (uint32_t)iu0 << u_lshift;
 				sw_world_surf_ctx.iv = (uint32_t)iv0 << 8;
-				sw_world_surf_ctx.iu_step = (int)((uint32_t)sw_lrint((float)(iu1 - iu0) * inv_blk) << u_lshift);
-				sw_world_surf_ctx.iv_step = (int)((uint32_t)sw_lrint((float)(iv1 - iv0) * inv_blk) << 8);
+				sw_world_surf_ctx.iu_step = (int)((uint32_t)diu << u_lshift);
+				sw_world_surf_ctx.iv_step = (int)((uint32_t)div << 8);
 				sw_world_surf_ctx.ikey = sw_depth_key(w);
-				sw_world_surf_ctx.depth_writes = 0;
-				if (ftb_mask)
+				unsigned blk_writes;
+				if (span_empty)
+				{
+					if (const_z_step)
+						sw_world_paint_surf_empty_constz_pmmx();
+					else
+						sw_world_paint_surf_empty_pmmx();
+					blk_writes = (unsigned)block;
+				}
+				else if (ftb_mask)
+				{
+					sw_world_surf_ctx.cw = cw + (x >> 5);
+					sw_world_surf_ctx.x0_shift = x & 31;
+					sw_world_surf_ctx.depth_writes = 0;
 					sw_world_paint_surf_block_pmmx();
+					blk_writes = sw_world_surf_ctx.depth_writes;
+				}
 				else
+				{
+					sw_world_surf_ctx.depth_writes = 0;
 					sw_world_paint_surf_zrun_pmmx();
-				const unsigned blk_writes = sw_world_surf_ctx.depth_writes;
+					blk_writes = sw_world_surf_ctx.depth_writes;
+				}
 				sw_stats.depth_writes += blk_writes;
 				sw_stats.bench_world_zaccepted += blk_writes;
 				sw_stats.bench_world_zreject += (unsigned)block - blk_writes;
