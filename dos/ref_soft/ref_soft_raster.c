@@ -6582,17 +6582,57 @@ static qboolean flex_mask_opaque_fast(const sw_flex_bproj_t *p0, const sw_flex_b
 		return false;
 	if ((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0) <= 0)
 		return false;
+	const int iw = image->width;
+	const int ih = image->height;
+	const float fw = (float)iw;
+	const float fh = (float)ih;
+	const qboolean rect_inside = all_inside &&
+		minimum_x >= 0 && minimum_x + width < sw_width &&
+		minimum_y >= 0 && minimum_y + height < sw_height;
+	if (!use_clut && width <= 2 && height <= 2 && rect_inside)
+	{
+		if (!sw_flexlut_ready)
+			sw_flex_lut_init();
+		const int tx = ClampI(sw_lrint(triangle->st[0][0] * fw - 0.5f), 0, iw - 1);
+		const int ty = ClampI(sw_lrint(triangle->st[0][1] * fh - 0.5f), 0, ih - 1);
+		const uint16_t texel = image->pixels[ty * iw + tx];
+		if (texel != 0)
+		{
+			const uint16_t col = (uint16_t)(sw_flex5r_hi[p0->cr][(texel >> 11) & 31] |
+				sw_flex6g_mid[p0->cg][(texel >> 5) & 63] | sw_flex5lut[p0->cb][texel & 31]);
+			const uint32_t dk = p0->depth_key;
+			const size_t idx = (size_t)minimum_y * (size_t)sw_width + (size_t)minimum_x;
+			unsigned writes = 0;
+			if (dk >= sw_depth[idx])
+			{
+				sw_color[idx] = col;
+				sw_depth[idx] = dk;
+				++writes;
+			}
+			if (width == 2 && dk >= sw_depth[idx + 1])
+			{
+				sw_color[idx + 1] = col;
+				sw_depth[idx + 1] = dk;
+				++writes;
+			}
+			if (height == 2 && dk >= sw_depth[idx + (size_t)sw_width])
+			{
+				sw_color[idx + (size_t)sw_width] = col;
+				sw_depth[idx + (size_t)sw_width] = dk;
+				++writes;
+			}
+			sw_stats.bench_pixels_flex += (unsigned)(1 + (width == 2) + (height == 2));
+			sw_stats.depth_writes += writes;
+		}
+		++sw_stats.triangles;
+		++sw_stats.flex_triangles;
+		++sw_stats.bench_flex_tris_mask;
+		return true;
+	}
 	flex_mask_vertex_t vertices[3];
 	vertices[0].x = x0; vertices[0].y = y0; vertices[0].depth = p0->depth_key;
 	vertices[1].x = x1; vertices[1].y = y1; vertices[1].depth = p1->depth_key;
 	vertices[2].x = x2; vertices[2].y = y2; vertices[2].depth = p2->depth_key;
-	const float fw = (float)image->width;
-	const float fh = (float)image->height;
-	const int iw = image->width;
-	const int ih = image->height;
-	const qboolean rect_inside = all_inside &&
-		minimum_x >= 0 && minimum_x + width < sw_width &&
-		minimum_y >= 0 && minimum_y + height < sw_height;
 	if (use_clut && image->src8 != NULL)
 	{
 		const byte *const src8 = image->src8;
@@ -6646,45 +6686,6 @@ static qboolean flex_mask_opaque_fast(const sw_flex_bproj_t *p0, const sw_flex_b
 	{
 		if (!sw_flexlut_ready)
 			sw_flex_lut_init();
-		if (width <= 2 && height <= 2 && rect_inside)
-		{
-			// 1..2 px micro-triangle: single sample + direct Z-test, zero mask hash!
-			const int tx = ClampI(sw_lrint(triangle->st[0][0] * fw - 0.5f), 0, iw - 1);
-			const int ty = ClampI(sw_lrint(triangle->st[0][1] * fh - 0.5f), 0, ih - 1);
-			const uint16_t texel = image->pixels[ty * iw + tx];
-			if (texel != 0)
-			{
-				const uint16_t col = (uint16_t)(sw_flex5r_hi[p0->cr][(texel >> 11) & 31] |
-					sw_flex6g_mid[p0->cg][(texel >> 5) & 63] | sw_flex5lut[p0->cb][texel & 31]);
-				const uint32_t dk = vertices[0].depth;
-				const size_t idx = (size_t)minimum_y * (size_t)sw_width + (size_t)minimum_x;
-				unsigned writes = 0;
-				if (dk >= sw_depth[idx])
-				{
-					sw_color[idx] = col;
-					sw_depth[idx] = dk;
-					++writes;
-				}
-				if (width == 2 && dk >= sw_depth[idx + 1])
-				{
-					sw_color[idx + 1] = col;
-					sw_depth[idx + 1] = dk;
-					++writes;
-				}
-				if (height == 2 && dk >= sw_depth[idx + (size_t)sw_width])
-				{
-					sw_color[idx + (size_t)sw_width] = col;
-					sw_depth[idx + (size_t)sw_width] = dk;
-					++writes;
-				}
-				sw_stats.bench_pixels_flex += (unsigned)(1 + (width == 2) + (height == 2));
-				sw_stats.depth_writes += writes;
-			}
-			++sw_stats.triangles;
-			++sw_stats.flex_triangles;
-			++sw_stats.bench_flex_tris_mask;
-			return true;
-		}
 		if (width <= 4 && height <= 4 && rect_inside)
 		{
 			// Small opaque micro-triangle (<=4x4): single sample + precomputed offsets.
@@ -6743,14 +6744,17 @@ static qboolean flex_mask_opaque_fast(const sw_flex_bproj_t *p0, const sw_flex_b
 		uint32_t *const zb_base = sw_depth + base;
 		const short *const offs = shape->offset;
 		const byte *const srcs = shape->source;
+		const uint32_t vdepth[3] = { vertices[0].depth, vertices[1].depth, vertices[2].depth };
+		const uint16_t vcolor[3] = { vertices[0].color, vertices[1].color, vertices[2].color };
 		for (int point = 0; point < cnt; ++point)
 		{
-			const flex_mask_vertex_t *source = &vertices[srcs[point]];
+			const int s = srcs[point];
 			const int off = offs[point];
-			if (source->depth >= zb_base[off])
+			const uint32_t dk = vdepth[s];
+			if (dk >= zb_base[off])
 			{
-				fb_base[off] = source->color;
-				zb_base[off] = source->depth;
+				fb_base[off] = vcolor[s];
+				zb_base[off] = dk;
 				++writes;
 			}
 		}
@@ -6874,13 +6878,150 @@ __asm__(
 	"ret\n"
 	".att_syntax prefix\n");
 
+typedef struct sw_flex_phase_ctx_s {
+	uint16_t *fb_row;      /*  0 */
+	uint32_t *zb_row;      /*  4 */
+	const uint16_t *pix;   /*  8 */
+	const uint16_t *r_hi;  /* 12 */
+	const uint16_t *g_mid; /* 16 */
+	const byte *b_lo;      /* 20 */
+	int iw;                /* 24 */
+	int rows;              /* 28 */
+	int left_ix;           /* 32 */
+	int left_istep;        /* 36 */
+	int right_ix;          /* 40 */
+	int right_istep;       /* 44 */
+	int base_iu;           /* 48 */
+	int base_it;           /* 52 */
+	int base_ik;           /* 56 */
+	int du_x;              /* 60 */
+	int dt_x;              /* 64 */
+	int dk_x;              /* 68 */
+	int du_y;              /* 72 */
+	int dt_y;              /* 76 */
+	int dk_y;              /* 80 */
+	int x_ref;             /* 84 */
+	int stride_fb;         /* 88 */
+	int stride_zb;         /* 92 */
+	unsigned writes;       /* 96 */
+	unsigned pixels;       /* 100 */
+	unsigned blocks;       /* 104 */
+} sw_flex_phase_ctx_t;
+
+typedef char sw_flex_phase_ctx_size_check[sizeof(sw_flex_phase_ctx_t) == 108 ? 1 : -1];
+sw_flex_phase_ctx_t sw_fp_ctx;
+extern void sw_flex_phase_565_pmmx(void);
+
+__asm__(
+	".intel_syntax noprefix\n"
+	".p2align 4\n"
+	".globl _sw_flex_phase_565_pmmx\n"
+	"_sw_flex_phase_565_pmmx:\n"
+	"push ebp\n"
+	"push ebx\n"
+	"push esi\n"
+	"push edi\n"
+	"sub esp, 8\n"
+	"sw_fp565_row:\n"
+	"mov eax, DWORD PTR [_sw_fp_ctx+32]\n"
+	"mov edx, eax\n"
+	"add edx, DWORD PTR [_sw_fp_ctx+36]\n"
+	"mov DWORD PTR [_sw_fp_ctx+32], edx\n"
+	"add eax, 0x7fff\n"
+	"sar eax, 16\n"
+	"mov ecx, DWORD PTR [_sw_fp_ctx+40]\n"
+	"mov edx, ecx\n"
+	"add edx, DWORD PTR [_sw_fp_ctx+44]\n"
+	"mov DWORD PTR [_sw_fp_ctx+40], edx\n"
+	"add ecx, 0x7fff\n"
+	"sar ecx, 16\n"
+	"dec ecx\n"
+	"sub ecx, eax\n"
+	"inc ecx\n"
+	"jle sw_fp565_next_row\n"
+	"mov DWORD PTR [esp+0], ecx\n"
+	"add DWORD PTR [_sw_fp_ctx+100], ecx\n"
+	"inc DWORD PTR [_sw_fp_ctx+104]\n"
+	"mov edi, DWORD PTR [_sw_fp_ctx+0]\n"
+	"lea edi, DWORD PTR [edi+eax*2]\n"
+	"mov esi, DWORD PTR [_sw_fp_ctx+4]\n"
+	"lea esi, DWORD PTR [esi+eax*4]\n"
+	"sub eax, DWORD PTR [_sw_fp_ctx+84]\n"
+	"mov ecx, eax\n"
+	"imul ecx, DWORD PTR [_sw_fp_ctx+60]\n"
+	"add ecx, DWORD PTR [_sw_fp_ctx+48]\n"
+	"mov ebx, eax\n"
+	"imul ebx, DWORD PTR [_sw_fp_ctx+64]\n"
+	"add ebx, DWORD PTR [_sw_fp_ctx+52]\n"
+	"mov ebp, eax\n"
+	"imul ebp, DWORD PTR [_sw_fp_ctx+68]\n"
+	"add ebp, DWORD PTR [_sw_fp_ctx+56]\n"
+	"sw_fp565_px:\n"
+	"cmp ebp, DWORD PTR [esi]\n"
+	"jb sw_fp565_skip\n"
+	"mov edx, ebx\n"
+	"sar edx, 16\n"
+	"imul edx, DWORD PTR [_sw_fp_ctx+24]\n"
+	"mov eax, ecx\n"
+	"sar eax, 16\n"
+	"add edx, eax\n"
+	"mov eax, DWORD PTR [_sw_fp_ctx+8]\n"
+	"movzx edx, WORD PTR [eax+edx*2]\n"
+	"test edx, edx\n"
+	"jz sw_fp565_skip\n"
+	"mov DWORD PTR [esp+4], ebx\n"
+	"mov eax, edx\n"
+	"shr eax, 11\n"
+	"mov ebx, DWORD PTR [_sw_fp_ctx+12]\n"
+	"movzx ebx, WORD PTR [ebx+eax*2]\n"
+	"mov eax, edx\n"
+	"shr eax, 5\n"
+	"and eax, 63\n"
+	"add eax, eax\n"
+	"add eax, DWORD PTR [_sw_fp_ctx+16]\n"
+	"or bx, WORD PTR [eax]\n"
+	"and edx, 31\n"
+	"mov eax, DWORD PTR [_sw_fp_ctx+20]\n"
+	"or bl, BYTE PTR [eax+edx]\n"
+	"mov WORD PTR [edi], bx\n"
+	"mov DWORD PTR [esi], ebp\n"
+	"inc DWORD PTR [_sw_fp_ctx+96]\n"
+	"mov ebx, DWORD PTR [esp+4]\n"
+	"sw_fp565_skip:\n"
+	"add ecx, DWORD PTR [_sw_fp_ctx+60]\n"
+	"add ebx, DWORD PTR [_sw_fp_ctx+64]\n"
+	"add ebp, DWORD PTR [_sw_fp_ctx+68]\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec DWORD PTR [esp+0]\n"
+	"jnz sw_fp565_px\n"
+	"sw_fp565_next_row:\n"
+	"mov eax, DWORD PTR [_sw_fp_ctx+72]\n"
+	"add DWORD PTR [_sw_fp_ctx+48], eax\n"
+	"mov eax, DWORD PTR [_sw_fp_ctx+76]\n"
+	"add DWORD PTR [_sw_fp_ctx+52], eax\n"
+	"mov eax, DWORD PTR [_sw_fp_ctx+80]\n"
+	"add DWORD PTR [_sw_fp_ctx+56], eax\n"
+	"mov eax, DWORD PTR [_sw_fp_ctx+88]\n"
+	"add DWORD PTR [_sw_fp_ctx+0], eax\n"
+	"mov eax, DWORD PTR [_sw_fp_ctx+92]\n"
+	"add DWORD PTR [_sw_fp_ctx+4], eax\n"
+	"dec DWORD PTR [_sw_fp_ctx+28]\n"
+	"jnz sw_fp565_row\n"
+	"add esp, 8\n"
+	"pop edi\n"
+	"pop esi\n"
+	"pop ebx\n"
+	"pop ebp\n"
+	"ret\n"
+	".att_syntax prefix\n");
+
 // Dedicated zero-float-per-scanline flat-lit affine triangle rasterizer.
 // Called for opaque flex triangles whose intensity variation across vertices
-// is < 0.45 (the ~90% common case). Uses 100% integer fixed-point scanline
-// stepping + _sw_flex_flat_span_pmmx.
+// is < 0.45 (the ~90% common case). Uses whole-phase RGB565 asm.
 static __attribute__((noinline)) void span_raster_flex_flat_affine(
 	const sw_flex_bproj_t *p0, const sw_flex_bproj_t *p1, const sw_flex_bproj_t *p2,
-	const float st[3][2], const float avg_i, const float denom, const sw_image_t *image)
+	const float st[3][2], const float denom, const sw_image_t *image)
 {
 	if (!sw_flexlut_ready)
 		sw_flex_lut_init();
@@ -6917,19 +7058,14 @@ static __attribute__((noinline)) void span_raster_flex_flat_affine(
 	const int du_x = sw_lrint(gs_x * 65536.0f);
 	const int dt_x = sw_lrint(gt_x * 65536.0f);
 	const int dk_x = sw_lrint(gw_x * SW_DEPTH_SCALE);
-	const uint16_t *const flat_rhi = sw_flex5r_hi[ClampI(sw_lrint(avg_i * sw_flex_affine_base[0] * 256.0f), 0, 512)];
-	const uint16_t *const flat_gmid = sw_flex6g_mid[ClampI(sw_lrint(avg_i * sw_flex_affine_base[1] * 256.0f), 0, 512)];
-	const byte *const flat_blut = sw_flex5lut[ClampI(sw_lrint(avg_i * sw_flex_affine_base[2] * 256.0f), 0, 512)];
+	const int avg_cr = ((int)p0->cr + (int)p1->cr + (int)p2->cr + 1) / 3;
+	const int avg_cg = ((int)p0->cg + (int)p1->cg + (int)p2->cg + 1) / 3;
+	const int avg_cb = ((int)p0->cb + (int)p1->cb + (int)p2->cb + 1) / 3;
+	const uint16_t *const flat_rhi = sw_flex5r_hi[avg_cr];
+	const uint16_t *const flat_gmid = sw_flex6g_mid[avg_cg];
+	const byte *const flat_blut = sw_flex5lut[avg_cb];
 
-	sw_flex_span_ctx.pix = image->pixels;
-	sw_flex_span_ctx.r_hi = flat_rhi;
-	sw_flex_span_ctx.g_mid = flat_gmid;
-	sw_flex_span_ctx.b_lo = flat_blut;
-	sw_flex_span_ctx.iw = iw;
-	sw_flex_span_ctx.du = du_x;
-	sw_flex_span_ctx.dt = dt_x;
-	sw_flex_span_ctx.ikey_step = dk_x;
-
+	qboolean span_ctx_ready = false;
 	const int max_u = (iw - 1) << 16;
 	const int max_v = (ih - 1) << 16;
 	const qboolean has_key = !image->no_zero_texel;
@@ -6939,12 +7075,12 @@ static __attribute__((noinline)) void span_raster_flex_flat_affine(
 	while (left_cur != bottom && verts[left_cur]->y <= (y + 0.5f))
 	{
 		left_prev = left_cur;
-		left_cur = (left_cur + 1) % 3;
+		if (++left_cur == 3) left_cur = 0;
 	}
 	while (right_cur != bottom && verts[right_cur]->y <= (y + 0.5f))
 	{
 		right_prev = right_cur;
-		right_cur = (right_cur + 2) % 3;
+		if (--right_cur < 0) right_cur = 2;
 	}
 	const sw_flex_bproj_t *lp0 = verts[left_prev], *lp1 = verts[left_cur];
 	const sw_flex_bproj_t *rp0 = verts[right_prev], *rp1 = verts[right_cur];
@@ -6995,6 +7131,7 @@ static __attribute__((noinline)) void span_raster_flex_flat_affine(
 
 	uint16_t *fb_row = sw_color + (size_t)y * (size_t)sw_width;
 	uint32_t *zb_row = sw_depth + (size_t)y * (size_t)sw_width;
+	qboolean fp_tri_ready = false;
 
 	while (y <= scan_last)
 	{
@@ -7003,70 +7140,194 @@ static __attribute__((noinline)) void span_raster_flex_flat_affine(
 			phase_last = min(phase_last, sw_ceil_int(verts[left_cur]->y - 0.5f) - 1);
 		if (right_cur != bottom)
 			phase_last = min(phase_last, sw_ceil_int(verts[right_cur]->y - 0.5f) - 1);
+		if (phase_last < y)
+			phase_last = y;
 		if (edges_fixed && int_attr_ok)
 		{
-			for (; y <= phase_last; ++y, base_iu += du_y, base_it += dt_y, base_ik += dk_y,
-				fb_row += sw_width, zb_row += sw_width)
+			const int rows = phase_last - y + 1;
+			qboolean phase_done = false;
 			{
-				++sw_stats.bench_flex_spans;
-				const int min_ix = left_ix < right_ix ? left_ix : right_ix;
-				const int max_ix = left_ix > right_ix ? left_ix : right_ix;
-				const int xa = ClampI((min_ix + 0x7FFF) >> 16, 0, sw_width - 1);
-				const int xb = ClampI(((max_ix + 0x7FFF) >> 16) - 1, 0, sw_width - 1);
-				left_ix += left_istep;
-				right_ix += right_istep;
-				if (xa > xb)
-					continue;
-				++sw_stats.bench_flex_blocks;
-				const int dx = xa - x_ref;
-				int iu = base_iu + dx * du_x;
-				int it = base_it + dx * dt_x;
-				uint32_t ikey = (uint32_t)(base_ik + dx * dk_x);
-				const int count = xb - xa + 1;
-				const int iu_last = iu + (count - 1) * du_x;
-				const int it_last = it + (count - 1) * dt_x;
-				sw_stats.bench_pixels_flex += (unsigned)count;
-				if ((unsigned)iu <= (unsigned)max_u && (unsigned)iu_last <= (unsigned)max_u &&
-					(unsigned)it <= (unsigned)max_v && (unsigned)it_last <= (unsigned)max_v)
+				const int rm1 = rows - 1;
+				const int l_end = left_ix + rm1 * left_istep;
+				const int r_end = right_ix + rm1 * right_istep;
+				int l0 = 0, l1 = 0, lstep = 0, r0 = 0, r1 = 0, rstep = 0;
+				qboolean ordered = false;
+				if (left_ix <= right_ix && l_end <= r_end)
 				{
-					sw_flex_span_ctx.fb = fb_row + xa;
-					sw_flex_span_ctx.zb = zb_row + xa;
-					sw_flex_span_ctx.count = count;
-					sw_flex_span_ctx.iu = iu;
-					sw_flex_span_ctx.it = it;
-					sw_flex_span_ctx.ikey = ikey;
-					sw_flex_span_ctx.writes = 0;
-					sw_flex_flat_span_pmmx();
-					sw_stats.depth_writes += sw_flex_span_ctx.writes;
+					l0 = left_ix; l1 = l_end; lstep = left_istep;
+					r0 = right_ix; r1 = r_end; rstep = right_istep;
+					ordered = true;
 				}
-				else
+				else if (right_ix <= left_ix && r_end <= l_end)
 				{
-					const uint16_t *const pix = image->pixels;
-					unsigned writes = 0;
-					for (int x = xa; x <= xb; ++x)
+					l0 = right_ix; l1 = r_end; lstep = right_istep;
+					r0 = left_ix; r1 = l_end; rstep = left_istep;
+					ordered = true;
+				}
+				if (ordered)
+				{
+					const int xa0 = (l0 + 0x7FFF) >> 16;
+					const int xb0 = ((r0 + 0x7FFF) >> 16) - 1;
+					const int xa1 = (l1 + 0x7FFF) >> 16;
+					const int xb1 = ((r1 + 0x7FFF) >> 16) - 1;
+					const int xa_min = xa0 < xa1 ? xa0 : xa1;
+					const int xb_max = xb0 > xb1 ? xb0 : xb1;
+					if (xa_min > xb_max)
 					{
-						if (ikey >= zb_row[x])
-						{
-							const int tx = ClampI(iu >> 16, 0, iw - 1);
-							const int ty = ClampI(it >> 16, 0, ih - 1);
-							const uint16_t texel = pix[ty * iw + tx];
-							if (!has_key || texel != 0)
-							{
-								fb_row[x] = (uint16_t)(flat_rhi[(texel >> 11) & 31] |
-									flat_gmid[(texel >> 5) & 63] | flat_blut[texel & 31]);
-								zb_row[x] = ikey;
-								++writes;
-							}
-						}
-						iu += du_x; it += dt_x; ikey += (uint32_t)dk_x;
+						y = phase_last + 1;
+						left_ix += rows * left_istep;
+						right_ix += rows * right_istep;
+						base_iu += rows * du_y;
+						base_it += rows * dt_y;
+						base_ik += rows * dk_y;
+						fb_row += (size_t)rows * (size_t)sw_width;
+						zb_row += (size_t)rows * (size_t)sw_width;
+						sw_stats.bench_flex_spans += (unsigned)rows;
+						phase_done = true;
 					}
-					sw_stats.depth_writes += writes;
+					else if (xa_min >= 0 && xb_max < sw_width)
+					{
+						const int dx_min = xa_min - x_ref;
+						const int dx_max = xb_max - x_ref;
+						const int u_tl = base_iu + dx_min * du_x;
+						const int u_tr = base_iu + dx_max * du_x;
+						const int u_bl = u_tl + rm1 * du_y;
+						const int u_br = u_tr + rm1 * du_y;
+						const int t_tl = base_it + dx_min * dt_x;
+						const int t_tr = base_it + dx_max * dt_x;
+						const int t_bl = t_tl + rm1 * dt_y;
+						const int t_br = t_tr + rm1 * dt_y;
+						if ((unsigned)u_tl <= (unsigned)max_u && (unsigned)u_tr <= (unsigned)max_u &&
+							(unsigned)u_bl <= (unsigned)max_u && (unsigned)u_br <= (unsigned)max_u &&
+							(unsigned)t_tl <= (unsigned)max_v && (unsigned)t_tr <= (unsigned)max_v &&
+							(unsigned)t_bl <= (unsigned)max_v && (unsigned)t_br <= (unsigned)max_v)
+						{
+							if (!fp_tri_ready)
+							{
+								sw_fp_ctx.pix = image->pixels;
+								sw_fp_ctx.r_hi = flat_rhi;
+								sw_fp_ctx.g_mid = flat_gmid;
+								sw_fp_ctx.b_lo = flat_blut;
+								sw_fp_ctx.iw = iw;
+								sw_fp_ctx.du_x = du_x;
+								sw_fp_ctx.dt_x = dt_x;
+								sw_fp_ctx.dk_x = dk_x;
+								sw_fp_ctx.du_y = du_y;
+								sw_fp_ctx.dt_y = dt_y;
+								sw_fp_ctx.dk_y = dk_y;
+								sw_fp_ctx.x_ref = x_ref;
+								sw_fp_ctx.stride_fb = sw_width * 2;
+								sw_fp_ctx.stride_zb = sw_width * 4;
+								fp_tri_ready = true;
+							}
+							sw_fp_ctx.fb_row = fb_row;
+							sw_fp_ctx.zb_row = zb_row;
+							sw_fp_ctx.rows = rows;
+							sw_fp_ctx.left_ix = l0;
+							sw_fp_ctx.left_istep = lstep;
+							sw_fp_ctx.right_ix = r0;
+							sw_fp_ctx.right_istep = rstep;
+							sw_fp_ctx.base_iu = base_iu;
+							sw_fp_ctx.base_it = base_it;
+							sw_fp_ctx.base_ik = base_ik;
+							sw_fp_ctx.writes = 0;
+							sw_fp_ctx.pixels = 0;
+							sw_fp_ctx.blocks = 0;
+							sw_flex_phase_565_pmmx();
+							y = phase_last + 1;
+							left_ix += rows * left_istep;
+							right_ix += rows * right_istep;
+							base_iu += rows * du_y;
+							base_it += rows * dt_y;
+							base_ik += rows * dk_y;
+							fb_row += (size_t)rows * (size_t)sw_width;
+							zb_row += (size_t)rows * (size_t)sw_width;
+							sw_stats.bench_flex_spans += (unsigned)rows;
+							sw_stats.bench_flex_blocks += sw_fp_ctx.blocks;
+							sw_stats.bench_pixels_flex += sw_fp_ctx.pixels;
+							sw_stats.depth_writes += sw_fp_ctx.writes;
+							phase_done = true;
+						}
+					}
+				}
+			}
+			if (!phase_done)
+			{
+				for (; y <= phase_last; ++y, base_iu += du_y, base_it += dt_y, base_ik += dk_y,
+					fb_row += sw_width, zb_row += sw_width)
+				{
+					++sw_stats.bench_flex_spans;
+					const int min_ix = left_ix < right_ix ? left_ix : right_ix;
+					const int max_ix = left_ix > right_ix ? left_ix : right_ix;
+					const int xa = ClampI((min_ix + 0x7FFF) >> 16, 0, sw_width - 1);
+					const int xb = ClampI(((max_ix + 0x7FFF) >> 16) - 1, 0, sw_width - 1);
+					left_ix += left_istep;
+					right_ix += right_istep;
+					if (xa > xb)
+						continue;
+					++sw_stats.bench_flex_blocks;
+					const int dx = xa - x_ref;
+					int iu = base_iu + dx * du_x;
+					int it = base_it + dx * dt_x;
+					uint32_t ikey = (uint32_t)(base_ik + dx * dk_x);
+					const int count = xb - xa + 1;
+					const int iu_last = iu + (count - 1) * du_x;
+					const int it_last = it + (count - 1) * dt_x;
+					sw_stats.bench_pixels_flex += (unsigned)count;
+					if ((unsigned)iu <= (unsigned)max_u && (unsigned)iu_last <= (unsigned)max_u &&
+						(unsigned)it <= (unsigned)max_v && (unsigned)it_last <= (unsigned)max_v)
+					{
+						if (!span_ctx_ready)
+						{
+							sw_flex_span_ctx.pix = image->pixels;
+							sw_flex_span_ctx.r_hi = flat_rhi;
+							sw_flex_span_ctx.g_mid = flat_gmid;
+							sw_flex_span_ctx.b_lo = flat_blut;
+							sw_flex_span_ctx.iw = iw;
+							sw_flex_span_ctx.du = du_x;
+							sw_flex_span_ctx.dt = dt_x;
+							sw_flex_span_ctx.ikey_step = dk_x;
+							span_ctx_ready = true;
+						}
+						sw_flex_span_ctx.fb = fb_row + xa;
+						sw_flex_span_ctx.zb = zb_row + xa;
+						sw_flex_span_ctx.count = count;
+						sw_flex_span_ctx.iu = iu;
+						sw_flex_span_ctx.it = it;
+						sw_flex_span_ctx.ikey = ikey;
+						sw_flex_span_ctx.writes = 0;
+						sw_flex_flat_span_pmmx();
+						sw_stats.depth_writes += sw_flex_span_ctx.writes;
+					}
+					else
+					{
+						const uint16_t *const pix = image->pixels;
+						unsigned writes = 0;
+						for (int x = xa; x <= xb; ++x)
+						{
+							if (ikey >= zb_row[x])
+							{
+								const int tx = ClampI(iu >> 16, 0, iw - 1);
+								const int ty = ClampI(it >> 16, 0, ih - 1);
+								const uint16_t texel = pix[ty * iw + tx];
+								if (!has_key || texel != 0)
+								{
+									fb_row[x] = (uint16_t)(flat_rhi[(texel >> 11) & 31] |
+										flat_gmid[(texel >> 5) & 63] | flat_blut[texel & 31]);
+									zb_row[x] = ikey;
+									++writes;
+								}
+							}
+							iu += du_x; it += dt_x; ikey += (uint32_t)dk_x;
+						}
+						sw_stats.depth_writes += writes;
+					}
 				}
 			}
 		}
 		else
 		{
-			for (; y <= phase_last; ++y, left_x += left_slope, right_x += right_slope,
+			for (; y <= phase_last; ++y,
 				base_iu += du_y, base_it += dt_y, base_ik += dk_y,
 				row_s += gs_y, row_t += gt_y, row_w += gw_y,
 				fb_row += sw_width, zb_row += sw_width)
@@ -7115,6 +7376,18 @@ static __attribute__((noinline)) void span_raster_flex_flat_affine(
 				if ((unsigned)iu <= (unsigned)max_u && (unsigned)iu_last <= (unsigned)max_u &&
 					(unsigned)it <= (unsigned)max_v && (unsigned)it_last <= (unsigned)max_v)
 				{
+					if (!span_ctx_ready)
+					{
+						sw_flex_span_ctx.pix = image->pixels;
+						sw_flex_span_ctx.r_hi = flat_rhi;
+						sw_flex_span_ctx.g_mid = flat_gmid;
+						sw_flex_span_ctx.b_lo = flat_blut;
+						sw_flex_span_ctx.iw = iw;
+						sw_flex_span_ctx.du = du_x;
+						sw_flex_span_ctx.dt = dt_x;
+						sw_flex_span_ctx.ikey_step = dk_x;
+						span_ctx_ready = true;
+					}
 					sw_flex_span_ctx.fb = fb_row + xa;
 					sw_flex_span_ctx.zb = zb_row + xa;
 					sw_flex_span_ctx.count = count;
@@ -8506,7 +8779,7 @@ void SW_RasterFlexEntity(const entity_t *entity, const sw_model_t *model, const 
 						const float i_max = max(i0, max(i1, i2));
 						if (!sw_clut_frame && (i_max - i_min) < 0.45f)
 						{
-							span_raster_flex_flat_affine(p0, p1, p2, rt->st, (i0 + i1 + i2) * (1.0f / 3.0f), area2, skin);
+							span_raster_flex_flat_affine(p0, p1, p2, rt->st, area2, skin);
 						}
 						else
 						{
