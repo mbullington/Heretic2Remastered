@@ -370,10 +370,9 @@ void SW_PutPixel(const int x, const int y, const float depth, const uint16_t col
 }
 
 
-static const uint16_t *sw_blend_lut_get(const uint32_t key, const uint16_t bmap[32])
+static const uint16_t *sw_blend_lut_find(const uint32_t key)
 {
 	const unsigned stamp = ++sw_blend_lut_stamp;
-	int victim = 0;
 	for (int i = 0; i < SW_BLEND_LUT_SLOTS; ++i)
 	{
 		if (sw_blend_lut[i].values != NULL && sw_blend_lut[i].key == key)
@@ -382,6 +381,16 @@ static const uint16_t *sw_blend_lut_get(const uint32_t key, const uint16_t bmap[
 			++sw_stats.bench_blend_lut_hits;
 			return sw_blend_lut[i].values;
 		}
+	}
+	return NULL;
+}
+
+static const uint16_t *sw_blend_lut_build(const uint32_t key, const uint16_t bmap[32])
+{
+	const unsigned stamp = sw_blend_lut_stamp;
+	int victim = 0;
+	for (int i = 0; i < SW_BLEND_LUT_SLOTS; ++i)
+	{
 		if (sw_blend_lut[i].values == NULL ||
 			(sw_blend_lut[victim].values != NULL && sw_blend_lut[i].stamp < sw_blend_lut[victim].stamp))
 			victim = i;
@@ -436,36 +445,42 @@ void SW_BlendRect(const int x, const int y, const int w, const int h, const uint
 		}
 		return;
 	}
-	// n = sr*alpha + dr*(255-alpha) reaches at most 248*255 = 63240 because
-	// the 565 channel masks cap sr/dr at 0xF8/0xFC, and (n*0x8081)>>23 is
-	// n/255 exactly for every n <= 63240 (swept exhaustively; 0x8081 =
-	// ceil(2^23/255)). SW_PutPixel's min(255, ...) is dead on this range
-	// (max quotient 248). Bit-identical to the per-pixel path it replaces.
-	const unsigned src_weight = alpha;
-	const unsigned dst_weight = 255u - alpha;
-	const unsigned sr = ((color >> 8) & 0xF8u) * src_weight;
-	const unsigned sg = ((color >> 3) & 0xFCu) * src_weight;
-	const unsigned sb = ((color << 3) & 0xF8u) * src_weight;
-	uint16_t rmap[32], gmap[64], bmap[32];
-	for (unsigned d = 0; d < 32; ++d)
-	{
-		const unsigned r = ((sr + (d << 3) * dst_weight) * 0x8081u) >> 23;
-		const unsigned b = ((sb + (d << 3) * dst_weight) * 0x8081u) >> 23;
-		rmap[d] = (uint16_t)((r & 0xF8u) << 8);
-		bmap[d] = (uint16_t)(b >> 3);
-	}
-	for (unsigned d = 0; d < 64; ++d)
-	{
-		const unsigned g = ((sg + (d << 2) * dst_weight) * 0x8081u) >> 23;
-		gmap[d] = (uint16_t)((g & 0xFCu) << 3);
-	}
 	const int pixel_count = (end_x - start_x) * (end_y - start_y);
 	const qboolean use_rgmap = pixel_count >= 4096;
-	if (use_rgmap)
-		for (unsigned d = 0; d < 2048; ++d)
-			sw_blend_rgmap[d] = (uint16_t)(rmap[d >> 6] | gmap[d & 63u]);
-	const uint16_t *const transfer = use_rgmap ?
-		sw_blend_lut_get(((uint32_t)color << 8) | alpha, bmap) : NULL;
+	const uint32_t lut_key = ((uint32_t)color << 8) | alpha;
+	const uint16_t *transfer = use_rgmap ? sw_blend_lut_find(lut_key) : NULL;
+	uint16_t rmap[32], gmap[64], bmap[32];
+	if (transfer == NULL)
+	{
+		// n = sr*alpha + dr*(255-alpha) reaches at most 248*255 = 63240 because
+		// the 565 channel masks cap sr/dr at 0xF8/0xFC, and (n*0x8081)>>23 is
+		// n/255 exactly for every n <= 63240 (swept exhaustively; 0x8081 =
+		// ceil(2^23/255)). SW_PutPixel's min(255, ...) is dead on this range
+		// (max quotient 248). Bit-identical to the per-pixel path it replaces.
+		const unsigned src_weight = alpha;
+		const unsigned dst_weight = 255u - alpha;
+		const unsigned sr = ((color >> 8) & 0xF8u) * src_weight;
+		const unsigned sg = ((color >> 3) & 0xFCu) * src_weight;
+		const unsigned sb = ((color << 3) & 0xF8u) * src_weight;
+		for (unsigned d = 0; d < 32; ++d)
+		{
+			const unsigned r = ((sr + (d << 3) * dst_weight) * 0x8081u) >> 23;
+			const unsigned b = ((sb + (d << 3) * dst_weight) * 0x8081u) >> 23;
+			rmap[d] = (uint16_t)((r & 0xF8u) << 8);
+			bmap[d] = (uint16_t)(b >> 3);
+		}
+		for (unsigned d = 0; d < 64; ++d)
+		{
+			const unsigned g = ((sg + (d << 2) * dst_weight) * 0x8081u) >> 23;
+			gmap[d] = (uint16_t)((g & 0xFCu) << 3);
+		}
+		if (use_rgmap)
+		{
+			for (unsigned d = 0; d < 2048; ++d)
+				sw_blend_rgmap[d] = (uint16_t)(rmap[d >> 6] | gmap[d & 63u]);
+			transfer = sw_blend_lut_build(lut_key, bmap);
+		}
+	}
 	if (transfer != NULL)
 	{
 		for (int row = start_y; row < end_y; ++row)

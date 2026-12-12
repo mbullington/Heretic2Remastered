@@ -197,4 +197,11 @@ target_link_libraries(SILVER PRIVATE
 	h2dos_Player
 	h2dos_H2Common)
 h2_dos_executable(SILVER)
+set_source_files_properties(
+	ref_soft/ref_soft_raster.c
+	ref_soft/ref_soft_framebuffer.c
+	ref_soft/ref_soft_image.c
+	ref_soft/ref_soft_model.c
+	ref_soft/ref_soft_flex.c
+	PROPERTIES COMPILE_OPTIONS "-march=pentium-mmx;-mtune=pentium-mmx;-fno-math-errno;-fno-trapping-math;-fno-signed-zeros;-fomit-frame-pointer")
 set_target_properties(SILVER PROPERTIES LINKER_LANGUAGE CXX)
