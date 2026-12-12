@@ -6927,6 +6927,19 @@ static const byte *sw_pt_rowcount_of(const uint16_t *stamp, const int radius)
 	return sw_pt_rowcount[(int)(((uintptr_t)stamp - (uintptr_t)sw_pt_data) / sizeof(sw_pt_data[0]))] + radius;
 }
 
+// Branchless exact RGB565 additive saturation: adds (rb_add = (r5<<11)|b5,
+// g_add = g6<<5) onto dst pixel without channel unpack/clamp branches.
+static inline uint16_t sw_rgb565_add_sat(const uint16_t dst, const uint32_t rb_add, const uint32_t g_add)
+{
+	uint32_t s_rb = ((uint32_t)dst & 0xF81Fu) + rb_add;
+	const uint32_t ovf_rb = s_rb & 0x10020u;
+	s_rb = (s_rb | (ovf_rb - (ovf_rb >> 5))) & 0xF81Fu;
+	uint32_t s_g = ((uint32_t)dst & 0x07E0u) + g_add;
+	const uint32_t ovf_g = s_g & 0x0800u;
+	s_g = (s_g | (ovf_g - (ovf_g >> 6))) & 0x07E0u;
+	return (uint16_t)(s_rb | s_g);
+}
+
 static void draw_particle(const particle_t *particle, const qboolean additive)
 {
 	int x, y;
@@ -6972,15 +6985,16 @@ static void draw_particle(const particle_t *particle, const qboolean additive)
 		{
 			if (!sw_pp_extent_built)
 				sw_pp_build_extents();
-			const uint32_t key = (depth > 1e30f) ? 0xFFFFFFFFu : (uint32_t)(depth * SW_DEPTH_SCALE);
+			const uint32_t key = (depth > 1e30f) ? 0xFFFFFFFFu : sw_depth_key(depth);
 			const unsigned sr = (color565 >> 8) & 0xF8u;
 			const unsigned sg = (color565 >> 3) & 0xFCu;
 			const unsigned sb = (color565 << 3) & 0xF8u;
+			const uint32_t rb_add = (uint32_t)color565 & 0xF81Fu;
+			const uint32_t g_add = (uint32_t)color565 & 0x07E0u;
+			const unsigned aw = color.a, dw = 255u - color.a;
+			const unsigned sr_aw = sr * aw, sg_aw = sg * aw, sb_aw = sb * aw;
 			for (int py = -radius; py <= radius; ++py)
 			{
-				// The general loop counted every in-disc px INCLUDING off-screen
-				// ones (PutPixel bounds-returned after the increments): count them
-				// arithmetically here so the evidence numbers stay identical.
 				const int xmax = sw_pp_extent[radius][py < 0 ? -py : py];
 				sw_stats.bench_part_px_point += (unsigned)(2 * xmax + 1);
 				sw_stats.bench_part_px_add += additive ? (unsigned)(2 * xmax + 1) : 0u;
@@ -6988,39 +7002,35 @@ static void draw_particle(const particle_t *particle, const qboolean additive)
 				if ((unsigned)dy >= (unsigned)sw_height)
 					continue;
 				if (!additive && color.a == 0)
-					continue; // PutPixel would run the z-gate then write nothing
+					continue;
 				const int px0 = max(-(int)xmax, -x);
 				const int px1 = min((int)xmax, sw_width - 1 - x);
 				uint16_t *const dst = sw_color + (size_t)dy * (size_t)sw_width + x;
 				const uint32_t *const zbr = sw_depth + (size_t)dy * (size_t)sw_width + x;
-				for (int px = px0; px <= px1; ++px)
+				if (additive)
 				{
-					if (zbr[px] > key)
-						continue;
-					uint16_t out;
-					if (additive)
+					for (int px = px0; px <= px1; ++px)
+						if (zbr[px] <= key)
+							dst[px] = sw_rgb565_add_sat(dst[px], rb_add, g_add);
+				}
+				else if (color.a == 255)
+				{
+					for (int px = px0; px <= px1; ++px)
+						if (zbr[px] <= key)
+							dst[px] = color565;
+				}
+				else
+				{
+					for (int px = px0; px <= px1; ++px)
 					{
-						// alpha==255 after premultiply: min(255, dr + sr).
+						if (zbr[px] > key)
+							continue;
 						const uint16_t d = dst[px];
-						const unsigned r = min(255u, ((d >> 8) & 0xF8u) + sr);
-						const unsigned g = min(255u, ((d >> 3) & 0xFCu) + sg);
-						const unsigned b = min(255u, ((d << 3) & 0xF8u) + sb);
-						out = SW_RGB565(r, g, b);
+						const unsigned r = ((sr_aw + ((d >> 8) & 0xF8u) * dw) * 0x8081u) >> 23;
+						const unsigned g = ((sg_aw + ((d >> 3) & 0xFCu) * dw) * 0x8081u) >> 23;
+						const unsigned b = ((sb_aw + ((d << 3) & 0xF8u) * dw) * 0x8081u) >> 23;
+						dst[px] = SW_RGB565(r, g, b);
 					}
-					else if (color.a == 255)
-					{
-						out = color565;
-					}
-					else
-					{
-						const uint16_t d = dst[px];
-						const unsigned aw = color.a, dw = 255u - color.a;
-						const unsigned r = ((sr * aw + ((d >> 8) & 0xF8u) * dw) * 0x8081u) >> 23;
-						const unsigned g = ((sg * aw + ((d >> 3) & 0xFCu) * dw) * 0x8081u) >> 23;
-						const unsigned b = ((sb * aw + ((d << 3) & 0xF8u) * dw) * 0x8081u) >> 23;
-						out = SW_RGB565(r, g, b);
-					}
-					dst[px] = out;
 				}
 			}
 			++sw_stats.particles;
@@ -7043,22 +7053,17 @@ static void draw_particle(const particle_t *particle, const qboolean additive)
 		stamp = sw_pt_lookup(image, type_index, radius);
 	if (stamp != NULL)
 	{
-		const uint32_t key = (depth > 1e30f) ? 0xFFFFFFFFu : (uint32_t)(depth * SW_DEPTH_SCALE);
-		const float fr = color.r / 255.0f;
-		const float fg = color.g / 255.0f;
-		const float fb = color.b / 255.0f;
-		const float fa = color.a / 255.0f;
-		// Per-particle alpha: modulate() sets it to this same constant for any
-		// nonzero source texel (and zero otherwise). additive premultiplied a==255.
-		const byte quad_alpha_const = (byte)ClampI((int)(255.0f * fa), 0, 255);
+		if (!sw_flexlut_ready)
+			sw_flex_lut_init();
+		const uint32_t key = (depth > 1e30f) ? 0xFFFFFFFFu : sw_depth_key(depth);
+		const byte quad_alpha_const = color.a;
+		const byte *const rlut = sw_flex5lut[color.r + (color.r >> 7)];
+		const byte *const glut = sw_flex6lut[color.g + (color.g >> 7)];
+		const byte *const blut = sw_flex5lut[color.b + (color.b >> 7)];
+		const unsigned aw = quad_alpha_const, dw = 255u - quad_alpha_const;
 		const byte *const rowcounts = sw_pt_rowcount_of(stamp, radius);
 		for (int py = -radius; py < radius; ++py)
 		{
-			// Counter parity with the general loop, INCLUDING off-screen px
-			// (PutPixel counted, then bounds-returned): the additive class counts
-			// all 2r px/row (it premultiplies a to 255, so quad_alpha==0 is
-			// impossible there); the other class counts nonzero-source px unless
-			// the whole particle is alpha 0.
 			sw_stats.bench_part_px_tex += additive ? (unsigned)(2 * radius) :
 				(quad_alpha_const != 0 ? (unsigned)rowcounts[py] : 0u);
 			sw_stats.bench_part_px_add += additive ? (unsigned)(2 * radius) : 0u;
@@ -7072,41 +7077,52 @@ static void draw_particle(const particle_t *particle, const qboolean additive)
 			uint16_t *const dst = sw_color + (size_t)dy * (size_t)sw_width + x;
 			const uint32_t *const zbr = sw_depth + (size_t)dy * (size_t)sw_width + x;
 			const uint16_t *const srow = stamp + (py + radius) * (radius * 2) + radius;
-			for (int px = px0; px <= px1; ++px)
+			if (additive)
 			{
-				const uint16_t source = srow[px];
-				if (source == 0)
-					continue; // colorkey: alpha 0, both classes write nothing
-				byte quad_alpha;
-				const uint16_t out = modulate(source, fr, fg, fb, fa, &quad_alpha);
-				if (zbr[px] > key)
-					continue;
-				uint16_t fin;
-				if (additive)
+				for (int px = px0; px <= px1; ++px)
 				{
+					if (zbr[px] > key)
+						continue;
+					const uint16_t source = srow[px];
+					if (source == 0)
+						continue;
+					const uint32_t rb_add = ((uint32_t)rlut[(source >> 11) & 31u] << 11) |
+						(uint32_t)blut[source & 31u];
+					const uint32_t g_add = (uint32_t)glut[(source >> 5) & 63u] << 5;
+					dst[px] = sw_rgb565_add_sat(dst[px], rb_add, g_add);
+				}
+			}
+			else if (quad_alpha_const == 255)
+			{
+				for (int px = px0; px <= px1; ++px)
+				{
+					if (zbr[px] > key)
+						continue;
+					const uint16_t source = srow[px];
+					if (source == 0)
+						continue;
+					dst[px] = (uint16_t)((rlut[(source >> 11) & 31u] << 11) |
+						(glut[(source >> 5) & 63u] << 5) | blut[source & 31u]);
+				}
+			}
+			else
+			{
+				for (int px = px0; px <= px1; ++px)
+				{
+					if (zbr[px] > key)
+						continue;
+					const uint16_t source = srow[px];
+					if (source == 0)
+						continue;
+					const unsigned mr = rlut[(source >> 11) & 31u];
+					const unsigned mg = glut[(source >> 5) & 63u];
+					const unsigned mb = blut[source & 31u];
 					const uint16_t d = dst[px];
-					const unsigned osr = (out >> 8) & 0xF8u;
-					const unsigned osg = (out >> 3) & 0xFCu;
-					const unsigned osb = (out << 3) & 0xF8u;
-					const unsigned r = min(255u, ((d >> 8) & 0xF8u) + osr);
-					const unsigned g = min(255u, ((d >> 3) & 0xFCu) + osg);
-					const unsigned b = min(255u, ((d << 3) & 0xF8u) + osb);
-					fin = SW_RGB565(r, g, b);
+					const unsigned r = ((mr * aw + ((unsigned)(d >> 11) & 31u) * dw) * 0x8081u) >> 23;
+					const unsigned g = ((mg * aw + ((unsigned)(d >> 5) & 63u) * dw) * 0x8081u) >> 23;
+					const unsigned b = ((mb * aw + (unsigned)(d & 31u) * dw) * 0x8081u) >> 23;
+					dst[px] = (uint16_t)((r << 11) | (g << 5) | b);
 				}
-				else if (quad_alpha_const == 255)
-				{
-					fin = out;
-				}
-				else
-				{
-					const uint16_t d = dst[px];
-					const unsigned aw = quad_alpha_const, dw = 255u - quad_alpha_const;
-					const unsigned r = ((((out >> 8) & 0xF8u) * aw + ((d >> 8) & 0xF8u) * dw) * 0x8081u) >> 23;
-					const unsigned g = ((((out >> 3) & 0xFCu) * aw + ((d >> 3) & 0xFCu) * dw) * 0x8081u) >> 23;
-					const unsigned b = ((((out << 3) & 0xF8u) * aw + ((d << 3) & 0xF8u) * dw) * 0x8081u) >> 23;
-					fin = SW_RGB565(r, g, b);
-				}
-				dst[px] = fin;
 			}
 		}
 		sw_stats.texture_particles += (type_index >= 22 && type_index < 36) ? 2 : 1;
@@ -7165,9 +7181,8 @@ static byte sw_dl_built[SW_DL_RADIUS_MAX + 1];
 typedef struct sw_dl_color_row_s {
 	uint16_t key;
 	byte valid;
-	byte r[256];
-	byte g[256];
-	byte b[256];
+	uint32_t rb[256];
+	uint32_t g[256];
 } sw_dl_color_row_t;
 static sw_dl_color_row_t sw_dl_color_rows[SW_DL_COLOR_SLOTS];
 
@@ -7223,10 +7238,15 @@ void SW_RasterLights(const refdef_t *fd)
 			++sw_stats.dynamic_lights;
 			continue;
 		}
+		if (x + radius < 0 || x - radius >= sw_width || y + radius < 0 || y - radius >= sw_height)
+		{
+			++sw_stats.dynamic_lights;
+			continue;
+		}
 		if (!sw_dl_built[radius])
 			sw_dl_build(radius);
 		const uint16_t color = SW_RGB565(light->color.r, light->color.g, light->color.b);
-		const uint32_t key = (depth > 1e30f) ? 0xFFFFFFFFu : (uint32_t)(depth * SW_DEPTH_SCALE);
+		const uint32_t key = (depth > 1e30f) ? 0xFFFFFFFFu : sw_depth_key(depth);
 		const unsigned sr = (color >> 8) & 0xF8u;
 		const unsigned sg = (color >> 3) & 0xFCu;
 		const unsigned sb = (color << 3) & 0xF8u;
@@ -7236,9 +7256,11 @@ void SW_RasterLights(const refdef_t *fd)
 		{
 			for (unsigned alpha = 0; alpha < 256; ++alpha)
 			{
-				color_row->r[alpha] = (byte)((((sr * alpha) * 0x8081u) >> 23) >> 3);
-				color_row->g[alpha] = (byte)((((sg * alpha) * 0x8081u) >> 23) >> 2);
-				color_row->b[alpha] = (byte)((((sb * alpha) * 0x8081u) >> 23) >> 3);
+				const uint32_t r5 = (((sr * alpha) * 0x8081u) >> 23) >> 3;
+				const uint32_t g6 = (((sg * alpha) * 0x8081u) >> 23) >> 2;
+				const uint32_t b5 = (((sb * alpha) * 0x8081u) >> 23) >> 3;
+				color_row->rb[alpha] = (r5 << 11) | b5;
+				color_row->g[alpha] = g6 << 5;
 			}
 			color_row->key = color;
 			color_row->valid = 1;
@@ -7248,36 +7270,36 @@ void SW_RasterLights(const refdef_t *fd)
 		if (sw_dl_alpha_tag[radius] != alpha_tag)
 		{
 			byte *const alpha_build = sw_dl_alpha[radius];
+			const float a_scale = light->color.a * 0.35f;
 			for (int d2 = 0; d2 <= radius * radius; ++d2)
-				alpha_build[d2] = (byte)(factor[d2] * light->color.a * 0.35f);
+				alpha_build[d2] = (byte)(factor[d2] * a_scale);
 			sw_dl_alpha_tag[radius] = alpha_tag;
 		}
 		const byte *const alpha_row = sw_dl_alpha[radius];
-		for (int py = -radius; py <= radius; ++py)
+		const uint32_t *const rb_tab = color_row->rb;
+		const uint32_t *const g_tab = color_row->g;
+		const int py0 = max(-radius, -y);
+		const int py1 = min(radius, sw_height - 1 - y);
+		for (int py = py0; py <= py1; ++py)
 		{
 			const int dy = y + py;
-			if ((unsigned)dy >= (unsigned)sw_height)
-				continue;
 			const int xmax = sw_dl_extent[radius][SW_DL_RADIUS_MAX + py];
 			const int px0 = max(-(int)xmax, -x);
 			const int px1 = min((int)xmax, sw_width - 1 - x);
+			if (px0 > px1)
+				continue;
 			uint16_t *const dst = sw_color + (size_t)dy * (size_t)sw_width + x;
 			const uint32_t *const zbr = sw_depth + (size_t)dy * (size_t)sw_width + x;
-			const int py2 = py * py;
-			for (int px = px0; px <= px1; ++px)
+			int d2 = py * py + px0 * px0;
+			int dd2 = 2 * px0 + 1;
+			for (int px = px0; px <= px1; ++px, d2 += dd2, dd2 += 2)
 			{
-				// SW_PutPixel production z-guard: writes iff key >= stored (rejects key < zb).
 				if (zbr[px] > key)
 					continue;
-				const byte alpha = alpha_row[py2 + px * px];
+				const byte alpha = alpha_row[d2];
 				if (alpha == 0)
 					continue;
-				const uint16_t dcol = dst[px];
-				const unsigned r = min(31u, (unsigned)(dcol >> 11) + color_row->r[alpha]);
-				const unsigned g = min(63u, (unsigned)((dcol >> 5) & 63u) + color_row->g[alpha]);
-				const unsigned b = min(31u, (unsigned)(dcol & 31u) + color_row->b[alpha]);
-				const uint16_t out = (uint16_t)((r << 11) | (g << 5) | b);
-				dst[px] = out;
+				dst[px] = sw_rgb565_add_sat(dst[px], rb_tab[alpha], g_tab[alpha]);
 			}
 		}
 		++sw_stats.dynamic_lights;

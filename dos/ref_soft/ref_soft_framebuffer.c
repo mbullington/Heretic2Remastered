@@ -411,6 +411,75 @@ static const uint16_t *sw_blend_lut_build(const uint32_t key, const uint16_t bma
 	return sw_blend_lut[victim].values;
 }
 
+#if defined(__i386__) && defined(__GNUC__)
+static void sw_blend_lut_row_pmmx(uint16_t *dst, const uint16_t *transfer, int count)
+{
+	int pairs = count >> 1;
+	if (pairs > 0)
+	{
+		__asm__ volatile(
+			".intel_syntax noprefix\n"
+			"push ebp\n"
+			"sub %2, 4\n"
+			"jl 2f\n"
+			"1:\n"
+			"mov eax, DWORD PTR [%0+0]\n"
+			"movzx edx, ax\n"
+			"shr eax, 16\n"
+			"movzx ebp, WORD PTR [%1+eax*2]\n"
+			"shl ebp, 16\n"
+			"mov bp, WORD PTR [%1+edx*2]\n"
+			"mov DWORD PTR [%0+0], ebp\n"
+			"mov eax, DWORD PTR [%0+4]\n"
+			"movzx edx, ax\n"
+			"shr eax, 16\n"
+			"movzx ebp, WORD PTR [%1+eax*2]\n"
+			"shl ebp, 16\n"
+			"mov bp, WORD PTR [%1+edx*2]\n"
+			"mov DWORD PTR [%0+4], ebp\n"
+			"mov eax, DWORD PTR [%0+8]\n"
+			"movzx edx, ax\n"
+			"shr eax, 16\n"
+			"movzx ebp, WORD PTR [%1+eax*2]\n"
+			"shl ebp, 16\n"
+			"mov bp, WORD PTR [%1+edx*2]\n"
+			"mov DWORD PTR [%0+8], ebp\n"
+			"mov eax, DWORD PTR [%0+12]\n"
+			"movzx edx, ax\n"
+			"shr eax, 16\n"
+			"movzx ebp, WORD PTR [%1+eax*2]\n"
+			"shl ebp, 16\n"
+			"mov bp, WORD PTR [%1+edx*2]\n"
+			"mov DWORD PTR [%0+12], ebp\n"
+			"add %0, 16\n"
+			"sub %2, 4\n"
+			"jge 1b\n"
+			"2:\n"
+			"add %2, 4\n"
+			"jz 4f\n"
+			"3:\n"
+			"mov eax, DWORD PTR [%0]\n"
+			"movzx edx, ax\n"
+			"shr eax, 16\n"
+			"movzx ebp, WORD PTR [%1+eax*2]\n"
+			"shl ebp, 16\n"
+			"mov bp, WORD PTR [%1+edx*2]\n"
+			"mov DWORD PTR [%0], ebp\n"
+			"add %0, 4\n"
+			"dec %2\n"
+			"jnz 3b\n"
+			"4:\n"
+			"pop ebp\n"
+			".att_syntax prefix\n"
+			: "+D"(dst), "+S"(transfer), "+c"(pairs)
+			:
+			: "eax", "edx", "cc", "memory");
+	}
+	if (count & 1)
+		*dst = transfer[*dst];
+}
+#endif
+
 void SW_BlendRect(const int x, const int y, const int w, const int h, const uint16_t color, const byte alpha)
 {
 	if (w <= 0 || h <= 0)
@@ -485,24 +554,15 @@ void SW_BlendRect(const int x, const int y, const int w, const int h, const uint
 	{
 		for (int row = start_y; row < end_y; ++row)
 		{
-			uint16_t *const dst = sw_color + (size_t)(y + row) * (size_t)sw_width + x;
-			int column = start_x;
-			for (; column + 4 <= end_x; column += 4)
-			{
-				const uint16_t out0 = transfer[dst[column]];
-				const uint16_t out1 = transfer[dst[column + 1]];
-				const uint16_t out2 = transfer[dst[column + 2]];
-				const uint16_t out3 = transfer[dst[column + 3]];
-				dst[column] = out0;
-				dst[column + 1] = out1;
-				dst[column + 2] = out2;
-				dst[column + 3] = out3;
-			}
-			for (; column < end_x; ++column)
-			{
-				const uint16_t out = transfer[dst[column]];
-				dst[column] = out;
-			}
+			uint16_t *const dst = sw_color + (size_t)(y + row) * (size_t)sw_width + x + start_x;
+			const int row_len = end_x - start_x;
+#if defined(__i386__) && defined(__GNUC__)
+			if (row_len > 0)
+				sw_blend_lut_row_pmmx(dst, transfer, row_len);
+#else
+			for (int column = 0; column < row_len; ++column)
+				dst[column] = transfer[dst[column]];
+#endif
 		}
 	}
 	else if (use_rgmap)
