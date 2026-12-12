@@ -2878,6 +2878,7 @@ static qboolean sw_trans_dst32_33_ready;
 static qboolean sw_trans_dst32_66_ready;
 static const sw_image_t *sw_trans_m8_img;
 static int sw_trans_m8_ws;
+static qboolean sw_trans_m8_has_zero;
 
 static void sw_trans_build_dst32(uint32_t *tab, const unsigned w_dst)
 {
@@ -2892,6 +2893,8 @@ static void sw_trans_build_dst32(uint32_t *tab, const unsigned w_dst)
 
 extern void sw_world_paint_trans_m8_33_pmmx(void);
 extern void sw_world_paint_trans_m8_66_pmmx(void);
+extern void sw_world_paint_trans_m8_128_33_pmmx(void);
+extern void sw_world_paint_trans_m8_128_66_pmmx(void);
 __asm__(
 	".intel_syntax noprefix\n"
 	".macro SW_WTRANS_M8_KERNEL sym, dst_sym, pfx\n"
@@ -2971,8 +2974,79 @@ __asm__(
 	"pop ebp\n"
 	"ret\n"
 	".endm\n"
+	".macro SW_WTRANS_M8_128_KERNEL sym, dst_sym, pfx\n"
+	".p2align 4\n"
+	".globl \\sym\n"
+	"\\sym:\n"
+	"push ebp\n"
+	"push ebx\n"
+	"push esi\n"
+	"push edi\n"
+	"mov edi, DWORD PTR [_sw_wtrans_ctx+0]\n"
+	"mov esi, DWORD PTR [_sw_wtrans_ctx+4]\n"
+	"mov ebx, DWORD PTR [_sw_wtrans_ctx+28]\n"
+	"mov ecx, DWORD PTR [_sw_wtrans_ctx+32]\n"
+	"mov ebp, DWORD PTR [_sw_wtrans_ctx+44]\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"ja \\pfx\\()_rej_enter\n"
+	"\\pfx\\()_px1:\n"
+	"mov eax, ecx\n"
+	"shr eax, 25\n"
+	"shld eax, ebx, 7\n"
+	"mov edx, DWORD PTR [_sw_wtrans_ctx+8]\n"
+	"movzx eax, BYTE PTR [edx+eax]\n"
+	"mov edx, DWORD PTR [_sw_trans_m8_tab+eax*4]\n"
+	"movzx eax, WORD PTR [edi]\n"
+	"add edx, DWORD PTR [\\dst_sym+eax*4]\n"
+	"shr edx, 5\n"
+	"and edx, 0x07e0f81f\n"
+	"mov eax, edx\n"
+	"shr eax, 16\n"
+	"or eax, edx\n"
+	"mov WORD PTR [edi], ax\n"
+	"add ebx, DWORD PTR [_sw_wtrans_ctx+36]\n"
+	"add ecx, DWORD PTR [_sw_wtrans_ctx+40]\n"
+	"add ebp, DWORD PTR [_sw_wtrans_ctx+48]\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec DWORD PTR [_sw_wtrans_ctx+24]\n"
+	"jz \\pfx\\()_done\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"jbe \\pfx\\()_px1\n"
+	"\\pfx\\()_rej_enter:\n"
+	"mov eax, DWORD PTR [_sw_wtrans_ctx+48]\n"
+	"mov edx, DWORD PTR [_sw_wtrans_ctx+24]\n"
+	"push edx\n"
+	"\\pfx\\()_rej_loop:\n"
+	"add ebp, eax\n"
+	"add esi, 4\n"
+	"dec edx\n"
+	"jz \\pfx\\()_rej_done\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"ja \\pfx\\()_rej_loop\n"
+	"pop eax\n"
+	"sub eax, edx\n"
+	"mov DWORD PTR [_sw_wtrans_ctx+24], edx\n"
+	"lea edi, [edi+eax*2]\n"
+	"mov edx, eax\n"
+	"imul edx, DWORD PTR [_sw_wtrans_ctx+36]\n"
+	"add ebx, edx\n"
+	"imul eax, DWORD PTR [_sw_wtrans_ctx+40]\n"
+	"add ecx, eax\n"
+	"jmp \\pfx\\()_px1\n"
+	"\\pfx\\()_rej_done:\n"
+	"add esp, 4\n"
+	"\\pfx\\()_done:\n"
+	"pop edi\n"
+	"pop esi\n"
+	"pop ebx\n"
+	"pop ebp\n"
+	"ret\n"
+	".endm\n"
 	"SW_WTRANS_M8_KERNEL _sw_world_paint_trans_m8_33_pmmx, _sw_trans_dst32_33, sw_wtm833\n"
 	"SW_WTRANS_M8_KERNEL _sw_world_paint_trans_m8_66_pmmx, _sw_trans_dst32_66, sw_wtm866\n"
+	"SW_WTRANS_M8_128_KERNEL _sw_world_paint_trans_m8_128_33_pmmx, _sw_trans_dst32_33, sw_wtm812833\n"
+	"SW_WTRANS_M8_128_KERNEL _sw_world_paint_trans_m8_128_66_pmmx, _sw_trans_dst32_66, sw_wtm812866\n"
 	".att_syntax prefix\n");
 
 static __attribute__((noinline)) void draw_face_spans_trans_fb(const screen_vertex_t *verts, const int n,
@@ -3005,11 +3079,15 @@ static __attribute__((noinline)) void draw_face_spans_trans_fb(const screen_vert
 	if (use_m8_asm && (sw_trans_m8_img != image || sw_trans_m8_ws != w_src))
 	{
 		const uint16_t *const pal = image->pal565;
+		qboolean has_zero = false;
 		for (int i = 0; i < 256; ++i)
 		{
 			const uint16_t t = pal[i];
 			if (t == 0)
+			{
 				sw_trans_m8_tab[i] = 0;
+				has_zero = true;
+			}
 			else
 				sw_trans_m8_tab[i] =
 					(((uint32_t)((t >> 5) & 63u) * (uint32_t)w_src) << 21) |
@@ -3018,7 +3096,10 @@ static __attribute__((noinline)) void draw_face_spans_trans_fb(const screen_vert
 		}
 		sw_trans_m8_img = image;
 		sw_trans_m8_ws = w_src;
+		sw_trans_m8_has_zero = has_zero;
 	}
+	const qboolean use_m8_128 = use_m8_asm && !sw_trans_m8_has_zero &&
+		image->width == 128 && image->height == 128;
 	const int mask_w = image->width - 1;
 	const int mask_h = image->height - 1;
 	const int iw = image->width;
@@ -3155,7 +3236,22 @@ static __attribute__((noinline)) void draw_face_spans_trans_fb(const screen_vert
 					}
 				}
 				uint32_t ikey = sw_depth_key(w);
-				if (use_m8_asm)
+				if (use_m8_128)
+				{
+					sw_wtrans_ctx.fb = fb_row + x;
+					sw_wtrans_ctx.zb = zb_row + x;
+					sw_wtrans_ctx.count = block;
+					sw_wtrans_ctx.iu = (int)((uint32_t)iu << 9);
+					sw_wtrans_ctx.it = (int)((uint32_t)it << 9);
+					sw_wtrans_ctx.iu_step = (int)((uint32_t)iu_step << 9);
+					sw_wtrans_ctx.it_step = (int)((uint32_t)it_step << 9);
+					sw_wtrans_ctx.ikey = ikey;
+					if (is_33)
+						sw_world_paint_trans_m8_128_33_pmmx();
+					else
+						sw_world_paint_trans_m8_128_66_pmmx();
+				}
+				else if (use_m8_asm)
 				{
 					sw_wtrans_ctx.fb = fb_row + x;
 					sw_wtrans_ctx.zb = zb_row + x;
@@ -4864,6 +4960,8 @@ static qboolean sky_cache_matches(const refdef_t *fd, const float rotation_angle
 		sky_cache_key.rotation_angle == rotation_angle;
 }
 
+static qboolean sw_sparse_zclear_ran;
+
 void SW_RasterSky(const refdef_t *fd)
 {
 	sw_init_inv_width();
@@ -4912,19 +5010,66 @@ void SW_RasterSky(const refdef_t *fd)
 			sw_ri.Con_Printf(PRINT_ALL, "sky: hit rframe=%u mask=%02x angles=%.4f %.4f %.4f holes=%u\n",
 				sw_stats.bench_frames, sky_cache_face_mask, fd->viewangles[0], fd->viewangles[1],
 				fd->viewangles[2], sw_stats.bench_holes_topband);
-		for (int y = minimum_y; y < maximum_y; ++y)
+		if (sw_sparse_zclear_ran && minimum_x == 0 && maximum_x == sw_width && sw_dbg_tag_x < 0)
 		{
-			const uint32_t *zb_row = sw_depth + (size_t)y * sw_width;
-			const uint16_t *src = sky_cache + y * sw_width + minimum_x;
-			uint16_t *dst = sw_color + y * sw_width + minimum_x;
-			for (int x = 0; x < maximum_x - minimum_x; ++x)
-				if (zb_row[minimum_x + x] == 0)
+			const int y0 = max(minimum_y, sw_cover_first_open);
+			const int y1 = min(maximum_y - 1, sw_cover_last_open);
+			const int nwords = (sw_width + 31) >> 5;
+			unsigned holes = 0;
+			for (int y = y0; y <= y1; ++y)
+			{
+				const uint32_t *const cw = sw_covermask[y];
+				const uint16_t *const src = sky_cache + (size_t)y * (size_t)sw_width;
+				uint16_t *const dst = sw_color + (size_t)y * (size_t)sw_width;
+				for (int w = 0; w < nwords; ++w)
 				{
-					dst[x] = src[x];
-					++sw_stats.bench_sky_holes;
-					if (sw_dbg_tag_x == minimum_x + x && sw_dbg_tag_y == y)
-						sw_ri.Con_Printf(PRINT_ALL, "tagxy sky-cache bf=%u color=%04x\n", sw_stats.bench_frames, src[x]);
+					const uint32_t inv = ~cw[w];
+					if (inv == 0)
+						continue;
+					const int x0 = w << 5;
+					if (inv == 0xFFFFFFFFu)
+					{
+						const int cnt = min(32, sw_width - x0);
+						memcpy(dst + x0, src + x0, (size_t)cnt * sizeof(uint16_t));
+						holes += (unsigned)cnt;
+					}
+					else
+					{
+						uint32_t m = inv;
+						while (m != 0)
+						{
+							const int b = __builtin_ctz(m);
+							const int px = x0 + b;
+							if (px < sw_width)
+							{
+								dst[px] = src[px];
+								++holes;
+							}
+							m &= m - 1u;
+						}
+					}
 				}
+			}
+			sw_stats.bench_sky_holes += holes;
+		}
+		else
+		{
+			const int miss_y0 = (sw_sparse_zclear_ran && sw_tile_y0 < 0) ? max(minimum_y, sw_cover_first_open) : minimum_y;
+	const int miss_y1 = (sw_sparse_zclear_ran && sw_tile_y0 < 0) ? min(maximum_y, sw_cover_last_open + 1) : maximum_y;
+	for (int y = miss_y0; y < miss_y1; ++y)
+			{
+				const uint32_t *zb_row = sw_depth + (size_t)y * sw_width;
+				const uint16_t *src = sky_cache + y * sw_width + minimum_x;
+				uint16_t *dst = sw_color + y * sw_width + minimum_x;
+				for (int x = 0; x < maximum_x - minimum_x; ++x)
+					if (zb_row[minimum_x + x] == 0)
+					{
+						dst[x] = src[x];
+						++sw_stats.bench_sky_holes;
+						if (sw_dbg_tag_x == minimum_x + x && sw_dbg_tag_y == y)
+							sw_ri.Con_Printf(PRINT_ALL, "tagxy sky-cache bf=%u color=%04x\n", sw_stats.bench_frames, src[x]);
+					}
+			}
 		}
 		sw_stats.sky_pixels += (unsigned)drawn_pixels;
 		sw_stats.sky_face_mask |= sky_cache_face_mask;
@@ -4958,7 +5103,9 @@ void SW_RasterSky(const refdef_t *fd)
 	const float center_y = fd->y + fd->height * 0.5f;
 	uint16_t *const cache_dst = (!rotating && sky_cache != NULL) ? sky_cache : NULL;
 	unsigned rendered_face_mask = 0;
-	for (int y = minimum_y; y < maximum_y; ++y)
+	const int miss_y0 = (sw_sparse_zclear_ran && sw_tile_y0 < 0) ? max(minimum_y, sw_cover_first_open) : minimum_y;
+	const int miss_y1 = (sw_sparse_zclear_ran && sw_tile_y0 < 0) ? min(maximum_y, sw_cover_last_open + 1) : maximum_y;
+	for (int y = miss_y0; y < miss_y1; ++y)
 	{
 		// S-buffer row-coverage proof: every pixel painted => no sky px here.
 		const uint32_t *cw = sw_covermask[y];
@@ -5474,9 +5621,176 @@ typedef struct sw_spr_ctx_s {
 typedef char sw_spr_ctx_size_check[sizeof(sw_spr_ctx_t) == 32 ? 1 : -1];
 sw_spr_ctx_t sw_spr_ctx;
 uint32_t sw_spr_add_lut[128]; // [0..31]=R, [32..95]=G, [96..127]=B in 0x07E0F81F layout
+static int sw_spr_add_lut_cr = -1, sw_spr_add_lut_cg = -1, sw_spr_add_lut_cb = -1;
+static unsigned sw_spr_add_lut_sa = 0xFFFFFFFFu;
 static uint32_t sw_spr_add_m8_tab[256];
 extern void sw_spr_add_m8_pmmx(void);
 extern void sw_spr_add_565_pmmx(void);
+
+static inline void sw_ensure_spr_add_lut(const int cr, const int cg, const int cb, const unsigned sa)
+{
+	if (sw_spr_add_lut_cr == cr && sw_spr_add_lut_cg == cg &&
+		sw_spr_add_lut_cb == cb && sw_spr_add_lut_sa == sa)
+		return;
+	const byte *const rlut = sw_flex5lut[cr];
+	const byte *const glut = sw_flex6lut[cg];
+	const byte *const blut = sw_flex5lut[cb];
+	if (sa == 255u)
+	{
+		for (int c = 0; c < 32; ++c)
+		{
+			sw_spr_add_lut[c] = (uint32_t)rlut[c] << 11;
+			sw_spr_add_lut[96 + c] = (uint32_t)blut[c];
+		}
+		for (int c = 0; c < 64; ++c)
+			sw_spr_add_lut[32 + c] = (uint32_t)glut[c] << 21;
+	}
+	else
+	{
+		for (int c = 0; c < 32; ++c)
+		{
+			sw_spr_add_lut[c] = (((unsigned)rlut[c] * sa * 0x8081u) >> 23) << 11;
+			sw_spr_add_lut[96 + c] = ((unsigned)blut[c] * sa * 0x8081u) >> 23;
+		}
+		for (int c = 0; c < 64; ++c)
+			sw_spr_add_lut[32 + c] = (((unsigned)glut[c] * sa * 0x8081u) >> 23) << 21;
+	}
+	sw_spr_add_lut_cr = cr;
+	sw_spr_add_lut_cg = cg;
+	sw_spr_add_lut_cb = cb;
+	sw_spr_add_lut_sa = sa;
+}
+
+typedef struct sw_fadd_ctx_s {
+	uint16_t *fb;          /*  0 */
+	const uint32_t *zb;    /*  4 */
+	const uint16_t *tex;   /*  8 */
+	int iw;                /* 12 */
+	int count;             /* 16 */
+	int iu;                /* 20 */
+	int it;                /* 24 */
+	int du;                /* 28 */
+	int dt;                /* 32 */
+	uint32_t ikey;         /* 36 */
+	int ikey_step;         /* 40 */
+	const uint16_t *rhi;   /* 44 */
+	const uint16_t *gmid;  /* 48 */
+	const byte *blut;      /* 52 */
+} sw_fadd_ctx_t;
+
+sw_fadd_ctx_t sw_fadd_ctx;
+extern void sw_flex_add_span_pmmx(void);
+
+__asm__(
+	".intel_syntax noprefix\n"
+	".p2align 4\n"
+	".globl _sw_flex_add_span_pmmx\n"
+	"_sw_flex_add_span_pmmx:\n"
+	"push ebp\n"
+	"push ebx\n"
+	"push esi\n"
+	"push edi\n"
+	"mov edi, DWORD PTR [_sw_fadd_ctx+0]\n"
+	"mov esi, DWORD PTR [_sw_fadd_ctx+4]\n"
+	"mov ebx, DWORD PTR [_sw_fadd_ctx+20]\n"
+	"mov ecx, DWORD PTR [_sw_fadd_ctx+24]\n"
+	"mov ebp, DWORD PTR [_sw_fadd_ctx+36]\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"ja sw_fa_rej_enter\n"
+	"sw_fa_px1:\n"
+	"mov eax, ecx\n"
+	"sar eax, 16\n"
+	"imul eax, DWORD PTR [_sw_fadd_ctx+12]\n"
+	"mov edx, ebx\n"
+	"sar edx, 16\n"
+	"add eax, edx\n"
+	"mov edx, DWORD PTR [_sw_fadd_ctx+8]\n"
+	"movzx edx, WORD PTR [edx+eax*2]\n"
+	"test edx, edx\n"
+	"jz sw_fa_step1\n"
+	"push ecx\n"
+	"mov eax, edx\n"
+	"shr eax, 11\n"
+	"mov ecx, DWORD PTR [_sw_fadd_ctx+44]\n"
+	"movzx eax, WORD PTR [ecx+eax*2]\n"
+	"mov ecx, edx\n"
+	"shr ecx, 5\n"
+	"and ecx, 63\n"
+	"push edx\n"
+	"mov edx, DWORD PTR [_sw_fadd_ctx+48]\n"
+	"movzx ecx, WORD PTR [edx+ecx*2]\n"
+	"shl ecx, 16\n"
+	"or eax, ecx\n"
+	"pop edx\n"
+	"and edx, 31\n"
+	"mov ecx, DWORD PTR [_sw_fadd_ctx+52]\n"
+	"movzx ecx, BYTE PTR [ecx+edx]\n"
+	"or eax, ecx\n"
+	"test eax, eax\n"
+	"jz sw_fa_pop_step\n"
+	"movzx edx, WORD PTR [edi]\n"
+	"mov ecx, edx\n"
+	"shl ecx, 16\n"
+	"or edx, ecx\n"
+	"and edx, 0x07e0f81f\n"
+	"add edx, eax\n"
+	"mov eax, edx\n"
+	"and eax, 0x08010020\n"
+	"jz sw_fa_nosat\n"
+	"mov ecx, eax\n"
+	"shr ecx, 5\n"
+	"sub eax, ecx\n"
+	"shr ecx, 1\n"
+	"or eax, ecx\n"
+	"or edx, eax\n"
+	"and edx, 0x07e0f81f\n"
+	"sw_fa_nosat:\n"
+	"mov eax, edx\n"
+	"shr eax, 16\n"
+	"or eax, edx\n"
+	"mov WORD PTR [edi], ax\n"
+	"sw_fa_pop_step:\n"
+	"pop ecx\n"
+	"sw_fa_step1:\n"
+	"add ebx, DWORD PTR [_sw_fadd_ctx+28]\n"
+	"add ecx, DWORD PTR [_sw_fadd_ctx+32]\n"
+	"add ebp, DWORD PTR [_sw_fadd_ctx+40]\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec DWORD PTR [_sw_fadd_ctx+16]\n"
+	"jz sw_fa_done\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"jbe sw_fa_px1\n"
+	"sw_fa_rej_enter:\n"
+	"mov eax, DWORD PTR [_sw_fadd_ctx+40]\n"
+	"mov edx, DWORD PTR [_sw_fadd_ctx+16]\n"
+	"push edx\n"
+	"sw_fa_rej_loop:\n"
+	"add ebp, eax\n"
+	"add esi, 4\n"
+	"dec edx\n"
+	"jz sw_fa_rej_done\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"ja sw_fa_rej_loop\n"
+	"pop eax\n"
+	"sub eax, edx\n"
+	"mov DWORD PTR [_sw_fadd_ctx+16], edx\n"
+	"lea edi, [edi+eax*2]\n"
+	"mov edx, eax\n"
+	"imul edx, DWORD PTR [_sw_fadd_ctx+28]\n"
+	"add ebx, edx\n"
+	"imul eax, DWORD PTR [_sw_fadd_ctx+32]\n"
+	"add ecx, eax\n"
+	"jmp sw_fa_px1\n"
+	"sw_fa_rej_done:\n"
+	"add esp, 4\n"
+	"sw_fa_done:\n"
+	"pop edi\n"
+	"pop esi\n"
+	"pop ebx\n"
+	"pop ebp\n"
+	"ret\n"
+	".att_syntax prefix\n");
 
 __asm__(
 	".intel_syntax noprefix\n"
@@ -5808,26 +6122,7 @@ static void draw_billboard_rect(const entity_t *entity, const sw_image_t *image,
 		}
 		else
 		{
-			if (sa == 255u)
-			{
-				for (int c = 0; c < 32; ++c)
-				{
-					sw_spr_add_lut[c] = (uint32_t)rlut[c] << 11;
-					sw_spr_add_lut[96 + c] = (uint32_t)blut[c];
-				}
-				for (int c = 0; c < 64; ++c)
-					sw_spr_add_lut[32 + c] = (uint32_t)glut[c] << 21;
-			}
-			else
-			{
-				for (int c = 0; c < 32; ++c)
-				{
-					sw_spr_add_lut[c] = (((unsigned)rlut[c] * sa * 0x8081u) >> 23) << 11;
-					sw_spr_add_lut[96 + c] = ((unsigned)blut[c] * sa * 0x8081u) >> 23;
-				}
-				for (int c = 0; c < 64; ++c)
-					sw_spr_add_lut[32 + c] = (((unsigned)glut[c] * sa * 0x8081u) >> 23) << 21;
-			}
+			sw_ensure_spr_add_lut(cr, cg, cb, sa);
 			const uint16_t *const tex = image->pixels;
 			if (u_in)
 			{
@@ -6176,6 +6471,52 @@ static void draw_variable_sprite(const entity_t *entity, const sw_model_t *model
 
 static void draw_line_sprite(const entity_t *entity, const sw_model_t *model)
 {
+	// Quick near-clip & frustum reject before CrossProduct/sqrtf/draw_sprite_poly.
+	const vec3_t ds = {
+		entity->startpos[0] - sw_refdef.vieworg[0],
+		entity->startpos[1] - sw_refdef.vieworg[1],
+		entity->startpos[2] - sw_refdef.vieworg[2]
+	};
+	const vec3_t de = {
+		entity->endpos[0] - sw_refdef.vieworg[0],
+		entity->endpos[1] - sw_refdef.vieworg[1],
+		entity->endpos[2] - sw_refdef.vieworg[2]
+	};
+	const float zs = dot3(ds, view_forward);
+	const float ze = dot3(de, view_forward);
+	if (zs < SW_NEAR_CLIP && ze < SW_NEAR_CLIP)
+	{
+		++sw_stats.sprite_entities;
+		++sw_stats.line_sprites;
+		return;
+	}
+	if (zs >= SW_NEAR_CLIP && ze >= SW_NEAR_CLIP)
+	{
+		const float half_w = max(fabsf(entity->scale), fabsf(entity->scale2)) * 0.5f;
+		const float inv_zs = 1.0f / zs, inv_ze = 1.0f / ze;
+		const float pad_x = half_w * projection_x * max(inv_zs, inv_ze) + 2.0f;
+		const float pad_y = half_w * projection_y * max(inv_zs, inv_ze) + 2.0f;
+		const float cx = sw_refdef.x + sw_refdef.width * 0.5f;
+		const float cy = sw_refdef.y + sw_refdef.height * 0.5f;
+		const float sx0 = cx + dot3(ds, view_right) * projection_x * inv_zs;
+		const float sx1 = cx + dot3(de, view_right) * projection_x * inv_ze;
+		if ((sx0 + pad_x < 0.0f && sx1 + pad_x < 0.0f) ||
+			(sx0 - pad_x >= (float)sw_width && sx1 - pad_x >= (float)sw_width))
+		{
+			++sw_stats.sprite_entities;
+			++sw_stats.line_sprites;
+			return;
+		}
+		const float sy0 = cy - dot3(ds, view_up) * projection_y * inv_zs;
+		const float sy1 = cy - dot3(de, view_up) * projection_y * inv_ze;
+		if ((sy0 + pad_y < 0.0f && sy1 + pad_y < 0.0f) ||
+			(sy0 - pad_y >= (float)sw_height && sy1 - pad_y >= (float)sw_height))
+		{
+			++sw_stats.sprite_entities;
+			++sw_stats.line_sprites;
+			return;
+		}
+	}
 	vec3_t diff;
 	for (int axis = 0; axis < 3; ++axis)
 		diff[axis] = entity->endpos[axis] - entity->startpos[axis];
@@ -6893,30 +7234,11 @@ static void span_raster_flex_triangle(const flex_screen_vertex_t a, const flex_s
 		const uint16_t *const tex = image->pixels;
 		const qboolean flat_z = fabsf(gw_x) < 1e-7f;
 		uint16_t sr_t[32], sg_t[64], sb_t[32], dr_t[32], dg_t[64], db_t[32];
-		if (additive)
+		if (additive && salpha != 255u)
 		{
-			if (salpha == 255u)
-			{
-				for (int ci = 0; ci < 32; ++ci)
-				{
-					sw_spr_add_lut[ci] = (uint32_t)rlut[ci] << 11;
-					sw_spr_add_lut[96 + ci] = (uint32_t)blut[ci];
-				}
-				for (int ci = 0; ci < 64; ++ci)
-					sw_spr_add_lut[32 + ci] = (uint32_t)glut[ci] << 21;
-			}
-			else
-			{
-				for (int ci = 0; ci < 32; ++ci)
-				{
-					sw_spr_add_lut[ci] = (((unsigned)rlut[ci] * salpha * 0x8081u) >> 23) << 11;
-					sw_spr_add_lut[96 + ci] = ((unsigned)blut[ci] * salpha * 0x8081u) >> 23;
-				}
-				for (int ci = 0; ci < 64; ++ci)
-					sw_spr_add_lut[32 + ci] = (((unsigned)glut[ci] * salpha * 0x8081u) >> 23) << 21;
-			}
+			sw_ensure_spr_add_lut(cr, cg, cb, salpha);
 		}
-		else if (salpha != 255u)
+		else if (!additive && salpha != 255u)
 		{
 			for (int ci = 0; ci < 32; ++ci)
 			{
@@ -6983,15 +7305,22 @@ static void span_raster_flex_triangle(const flex_screen_vertex_t a, const flex_s
 			float v0b = vz * iz0;
 			while (remaining > 0)
 			{
-				const int block = flat_z ? remaining : (remaining <= 64 ? remaining : 64);
+				const qboolean span_flat = flat_z ||
+					(remaining == 1) ||
+					(remaining <= 16 && fabsf(gw_x * (float)remaining) < 0.005f * w);
+				const int block = span_flat ? remaining : (remaining <= 64 ? remaining : 64);
 				++sw_stats.bench_flex_blocks;
 				if (w <= 0.0f)
 					break;
 				int iu = sw_lrint(u0 * 65536.0f);
 				int it = sw_lrint(v0b * 65536.0f);
-				int du, dt;
+				int du = 0, dt = 0;
 				float w_end = w, uz_next = uz, vz_next = vz, u1 = u0, v1b = v0b;
-				if (flat_z)
+				if (block == 1)
+				{
+					// Single-pixel span: no step or second divide needed.
+				}
+				else if (span_flat)
 				{
 					du = sw_lrint(guz_x * iz0 * 65536.0f);
 					dt = sw_lrint(gvz_x * iz0 * 65536.0f);
@@ -7019,30 +7348,80 @@ static void span_raster_flex_triangle(const flex_screen_vertex_t a, const flex_s
 					it >= 0 && (it >> 16) < ih && it_last >= 0 && (it_last >> 16) < ih;
 				if (additive)
 				{
-					for (; x < x_end; ++x)
+					if (salpha == 255u && !no_depth_test && uv_in && block >= 4)
 					{
-						if (no_depth_test || ikey >= zb_row[x])
+						sw_fadd_ctx.fb = fb_row + x;
+						sw_fadd_ctx.zb = zb_row + x;
+						sw_fadd_ctx.tex = tex;
+						sw_fadd_ctx.iw = iw;
+						sw_fadd_ctx.count = block;
+						sw_fadd_ctx.iu = iu;
+						sw_fadd_ctx.it = it;
+						sw_fadd_ctx.du = du;
+						sw_fadd_ctx.dt = dt;
+						sw_fadd_ctx.ikey = ikey;
+						sw_fadd_ctx.ikey_step = face_ikey_step;
+						sw_fadd_ctx.rhi = rhi;
+						sw_fadd_ctx.gmid = gmid;
+						sw_fadd_ctx.blut = blut;
+						sw_flex_add_span_pmmx();
+						x = x_end;
+					}
+					else if (salpha == 255u)
+					{
+						for (; x < x_end; ++x)
 						{
-							const uint16_t texel = uv_in
-								? tex[(it >> 16) * iw + (iu >> 16)]
-								: tex[ClampI(it >> 16, 0, ih - 1) * iw + ClampI(iu >> 16, 0, iw - 1)];
-							if (texel != 0)
+							if (no_depth_test || ikey >= zb_row[x])
 							{
-								const uint32_t add = sw_spr_add_lut[(texel >> 11) & 31u] |
-									sw_spr_add_lut[32 + ((texel >> 5) & 63u)] |
-									sw_spr_add_lut[96 + (texel & 31u)];
-								if (add != 0)
+								const uint16_t texel = uv_in
+									? tex[(it >> 16) * iw + (iu >> 16)]
+									: tex[ClampI(it >> 16, 0, ih - 1) * iw + ClampI(iu >> 16, 0, iw - 1)];
+								if (texel != 0)
 								{
-									const uint32_t d = fb_row[x];
-									uint32_t s = ((d | (d << 16)) & 0x07E0F81Fu) + add;
-									const uint32_t ov = s & 0x08010020u;
-									if (ov != 0)
-										s = (s | ((ov - (ov >> 5)) | (ov >> 6))) & 0x07E0F81Fu;
-									fb_row[x] = (uint16_t)(s | (s >> 16));
+									const uint32_t add = ((uint32_t)gmid[(texel >> 5) & 63u] << 16) |
+										(uint32_t)rhi[(texel >> 11) & 31u] |
+										(uint32_t)blut[texel & 31u];
+									if (add != 0)
+									{
+										const uint32_t d = fb_row[x];
+										uint32_t s = ((d | (d << 16)) & 0x07E0F81Fu) + add;
+										const uint32_t ov = s & 0x08010020u;
+										if (ov != 0)
+											s = (s | ((ov - (ov >> 5)) | (ov >> 6))) & 0x07E0F81Fu;
+										fb_row[x] = (uint16_t)(s | (s >> 16));
+									}
 								}
 							}
+							iu += du; it += dt; ikey += (uint32_t)face_ikey_step;
 						}
-						iu += du; it += dt; ikey += (uint32_t)face_ikey_step;
+					}
+					else
+					{
+						for (; x < x_end; ++x)
+						{
+							if (no_depth_test || ikey >= zb_row[x])
+							{
+								const uint16_t texel = uv_in
+									? tex[(it >> 16) * iw + (iu >> 16)]
+									: tex[ClampI(it >> 16, 0, ih - 1) * iw + ClampI(iu >> 16, 0, iw - 1)];
+								if (texel != 0)
+								{
+									const uint32_t add = sw_spr_add_lut[(texel >> 11) & 31u] |
+										sw_spr_add_lut[32 + ((texel >> 5) & 63u)] |
+										sw_spr_add_lut[96 + (texel & 31u)];
+									if (add != 0)
+									{
+										const uint32_t d = fb_row[x];
+										uint32_t s = ((d | (d << 16)) & 0x07E0F81Fu) + add;
+										const uint32_t ov = s & 0x08010020u;
+										if (ov != 0)
+											s = (s | ((ov - (ov >> 5)) | (ov >> 6))) & 0x07E0F81Fu;
+										fb_row[x] = (uint16_t)(s | (s >> 16));
+									}
+								}
+							}
+							iu += du; it += dt; ikey += (uint32_t)face_ikey_step;
+						}
 					}
 				}
 				else if (salpha == 255u)
@@ -10400,9 +10779,12 @@ typedef struct sw_pt_ctx_s {
 	const uint16_t *srow;   /*  8 */
 	uint32_t key;           /* 12 */
 	int count;              /* 16 */
+	const uint16_t *rhi;    /* 20 */
+	const uint16_t *gmid;   /* 24 */
+	const byte *blut;       /* 28 */
 } sw_pt_ctx_t;
 
-typedef char sw_pt_ctx_size_check[sizeof(sw_pt_ctx_t) == 20 ? 1 : -1];
+typedef char sw_pt_ctx_size_check[sizeof(sw_pt_ctx_t) == 32 ? 1 : -1];
 sw_pt_ctx_t sw_pt_ctx;
 uint16_t sw_pt_lut[256]; // [0..31]=sr, [32..95]=sg, [96..127]=sb, [128..159]=dr, [160..223]=dg, [224..255]=db
 extern void sw_pt_blend_row_pmmx(void);
@@ -10534,7 +10916,132 @@ __asm__(
 	"pop ebx\n"
 	"pop ebp\n"
 	"ret\n"
+	"\n"
+	".p2align 4\n"
+	".globl _sw_pt_add_row_pmmx\n"
+	"_sw_pt_add_row_pmmx:\n"
+	"push ebp\n"
+	"push ebx\n"
+	"push esi\n"
+	"push edi\n"
+	"mov edi, DWORD PTR [_sw_pt_ctx+0]\n"
+	"mov esi, DWORD PTR [_sw_pt_ctx+4]\n"
+	"mov ebx, DWORD PTR [_sw_pt_ctx+8]\n"
+	"mov ebp, DWORD PTR [_sw_pt_ctx+12]\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"ja sw_pta_rej_enter\n"
+	"sw_pta_px1:\n"
+	"movzx edx, WORD PTR [ebx]\n"
+	"test edx, edx\n"
+	"jz sw_pta_step1\n"
+	"mov eax, edx\n"
+	"shr eax, 11\n"
+	"mov ecx, DWORD PTR [_sw_pt_ctx+20]\n"
+	"movzx ecx, WORD PTR [ecx+eax*2]\n"
+	"mov eax, edx\n"
+	"shr eax, 5\n"
+	"and eax, 63\n"
+	"push edx\n"
+	"mov edx, DWORD PTR [_sw_pt_ctx+24]\n"
+	"movzx eax, WORD PTR [edx+eax*2]\n"
+	"shl eax, 16\n"
+	"or ecx, eax\n"
+	"pop edx\n"
+	"and edx, 31\n"
+	"mov eax, DWORD PTR [_sw_pt_ctx+28]\n"
+	"movzx eax, BYTE PTR [eax+edx]\n"
+	"or ecx, eax\n"
+	"test ecx, ecx\n"
+	"jz sw_pta_step1\n"
+	"movzx eax, WORD PTR [edi]\n"
+	"mov edx, eax\n"
+	"shl edx, 16\n"
+	"or eax, edx\n"
+	"and eax, 0x07e0f81f\n"
+	"add eax, ecx\n"
+	"mov edx, eax\n"
+	"and edx, 0x08010020\n"
+	"jz sw_pta_nosat\n"
+	"mov ecx, edx\n"
+	"shr ecx, 5\n"
+	"sub edx, ecx\n"
+	"shr ecx, 1\n"
+	"or edx, ecx\n"
+	"or eax, edx\n"
+	"and eax, 0x07e0f81f\n"
+	"sw_pta_nosat:\n"
+	"mov edx, eax\n"
+	"shr edx, 16\n"
+	"or eax, edx\n"
+	"mov WORD PTR [edi], ax\n"
+	"sw_pta_step1:\n"
+	"add ebx, 2\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec DWORD PTR [_sw_pt_ctx+16]\n"
+	"jz sw_pta_done\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"jbe sw_pta_px1\n"
+	"sw_pta_rej_enter:\n"
+	"mov ecx, DWORD PTR [_sw_pt_ctx+16]\n"
+	"sw_pta_rej4:\n"
+	"cmp ecx, 4\n"
+	"jl sw_pta_rej1\n"
+	"cmp DWORD PTR [esi+0], ebp\n"
+	"jbe sw_pta_to_px1\n"
+	"cmp DWORD PTR [esi+4], ebp\n"
+	"jbe sw_pta_to_px1_1\n"
+	"cmp DWORD PTR [esi+8], ebp\n"
+	"jbe sw_pta_to_px1_2\n"
+	"cmp DWORD PTR [esi+12], ebp\n"
+	"jbe sw_pta_to_px1_3\n"
+	"add ebx, 8\n"
+	"add edi, 8\n"
+	"add esi, 16\n"
+	"sub ecx, 4\n"
+	"jnz sw_pta_rej4\n"
+	"jmp sw_pta_done\n"
+	"sw_pta_to_px1_3:\n"
+	"add ebx, 6\n"
+	"add edi, 6\n"
+	"add esi, 12\n"
+	"sub ecx, 3\n"
+	"mov DWORD PTR [_sw_pt_ctx+16], ecx\n"
+	"jmp sw_pta_px1\n"
+	"sw_pta_to_px1_2:\n"
+	"add ebx, 4\n"
+	"add edi, 4\n"
+	"add esi, 8\n"
+	"sub ecx, 2\n"
+	"mov DWORD PTR [_sw_pt_ctx+16], ecx\n"
+	"jmp sw_pta_px1\n"
+	"sw_pta_to_px1_1:\n"
+	"add ebx, 2\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec ecx\n"
+	"sw_pta_to_px1:\n"
+	"mov DWORD PTR [_sw_pt_ctx+16], ecx\n"
+	"jmp sw_pta_px1\n"
+	"sw_pta_rej1:\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"jbe sw_pta_to_px1\n"
+	"add ebx, 2\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec ecx\n"
+	"jnz sw_pta_rej1\n"
+	"sw_pta_done:\n"
+	"pop edi\n"
+	"pop esi\n"
+	"pop ebx\n"
+	"pop ebp\n"
+	"ret\n"
 	".att_syntax prefix\n");
+
+extern void sw_pt_add_row_pmmx(void);
+static int sw_pt_lut_cr = -1, sw_pt_lut_cg = -1, sw_pt_lut_cb = -1;
+static unsigned sw_pt_lut_aw = 0xFFFFFFFFu;
 
 static void draw_particle(const particle_t *particle, const qboolean additive)
 {
@@ -10683,26 +11190,21 @@ static void draw_particle(const particle_t *particle, const qboolean additive)
 			const int row_cnt = px1 - px0 + 1;
 			if (additive)
 			{
+				sw_pt_ctx.key = key;
+				sw_pt_ctx.rhi = rhi;
+				sw_pt_ctx.gmid = gmid;
+				sw_pt_ctx.blut = blut;
 				for (int py = py0; py <= py1; ++py)
 				{
 					sw_stats.bench_part_px_tex += (unsigned)(2 * radius);
 					sw_stats.bench_part_px_add += (unsigned)(2 * radius);
 					const int dy = y + py;
-					uint16_t *const dst = sw_color + (size_t)dy * (size_t)sw_width + x;
-					const uint32_t *const zbr = sw_depth + (size_t)dy * (size_t)sw_width + x;
-					const uint16_t *const srow = stamp + (py + radius) * (radius * 2) + radius;
-					for (int px = px0; px <= px1; ++px)
-					{
-						if (zbr[px] > key)
-							continue;
-						const uint16_t source = srow[px];
-						if (source == 0)
-							continue;
-						const uint32_t rb_add = ((uint32_t)rhi[(source >> 11) & 31u]) |
-							(uint32_t)blut[source & 31u];
-						const uint32_t g_add = (uint32_t)gmid[(source >> 5) & 63u];
-						dst[px] = sw_rgb565_add_sat(dst[px], rb_add, g_add);
-					}
+					const size_t row_off = (size_t)dy * (size_t)sw_width + (size_t)(x + px0);
+					sw_pt_ctx.dst = sw_color + row_off;
+					sw_pt_ctx.zbr = sw_depth + row_off;
+					sw_pt_ctx.srow = stamp + (py + radius) * (radius * 2) + (px0 + radius);
+					sw_pt_ctx.count = row_cnt;
+					sw_pt_add_row_pmmx();
 				}
 			}
 			else if (quad_alpha_const == 255)
@@ -10728,17 +11230,24 @@ static void draw_particle(const particle_t *particle, const qboolean additive)
 			}
 			else
 			{
-				for (int c = 0; c < 32; ++c)
+				if (sw_pt_lut_cr != cr || sw_pt_lut_cg != cg || sw_pt_lut_cb != cb || sw_pt_lut_aw != aw)
 				{
-					sw_pt_lut[c] = (uint16_t)((unsigned)rlut[c] * aw + 1u);
-					sw_pt_lut[96 + c] = (uint16_t)((unsigned)blut[c] * aw + 1u);
-					sw_pt_lut[128 + c] = (uint16_t)((unsigned)c * dw);
-					sw_pt_lut[224 + c] = (uint16_t)((unsigned)c * dw);
-				}
-				for (int c = 0; c < 64; ++c)
-				{
-					sw_pt_lut[32 + c] = (uint16_t)((unsigned)glut[c] * aw + 1u);
-					sw_pt_lut[160 + c] = (uint16_t)((unsigned)c * dw);
+					for (int c = 0; c < 32; ++c)
+					{
+						sw_pt_lut[c] = (uint16_t)((unsigned)rlut[c] * aw + 1u);
+						sw_pt_lut[96 + c] = (uint16_t)((unsigned)blut[c] * aw + 1u);
+						sw_pt_lut[128 + c] = (uint16_t)((unsigned)c * dw);
+						sw_pt_lut[224 + c] = (uint16_t)((unsigned)c * dw);
+					}
+					for (int c = 0; c < 64; ++c)
+					{
+						sw_pt_lut[32 + c] = (uint16_t)((unsigned)glut[c] * aw + 1u);
+						sw_pt_lut[160 + c] = (uint16_t)((unsigned)c * dw);
+					}
+					sw_pt_lut_cr = cr;
+					sw_pt_lut_cg = cg;
+					sw_pt_lut_cb = cb;
+					sw_pt_lut_aw = aw;
 				}
 				sw_pt_ctx.key = key;
 				for (int py = py0; py <= py1; ++py)
@@ -11301,17 +11810,22 @@ int SW_RenderFrame(const refdef_t *fd)
 	SW_RasterWorld(fd);
 	{
 		const uclock_t next = uclock();
-		sw_stats.bench_us_world += (unsigned long long)(next - mark);
+		const unsigned long long dt = (unsigned long long)(next - mark);
+		sw_stats.bench_us_world += dt;
+		sw_stats.bench_us_world_setup += dt;
 		mark = next;
 	}
+	sw_sparse_zclear_ran = false;
 	if (sparse_zclear)
 	{
 		sw_clear_uncovered_depth();
+		sw_sparse_zclear_ran = true;
 		const uclock_t next = uclock();
 		sw_stats.bench_us_clear += (unsigned long long)(next - mark);
 		mark = next;
 	}
 	SW_RasterSky(fd);
+	sw_sparse_zclear_ran = false;
 	{
 		const uclock_t next = uclock();
 		sw_stats.bench_us_sky += (unsigned long long)(next - mark);
@@ -11330,7 +11844,9 @@ int SW_RenderFrame(const refdef_t *fd)
 	SW_RasterWorldTrans();
 	{
 		const uclock_t next = uclock();
-		sw_stats.bench_us_world += (unsigned long long)(next - mark);
+		const unsigned long long dt = (unsigned long long)(next - mark);
+		sw_stats.bench_us_world += dt;
+		sw_stats.bench_us_world_spans += dt;
 		mark = next;
 	}
 	SW_RasterParticles(fd);
