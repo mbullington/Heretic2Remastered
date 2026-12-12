@@ -2850,6 +2850,420 @@ phase_advance:
 	++sw_stats.triangles;
 }
 
+// Fast fullbright translucent world span path (SURF_TRANS33 / SURF_TRANS66
+// water & warp surfaces). Uses packed 0x07E0F81F 5-bit fixed-point blend
+// (10/32 + 22/32 for TRANS33 -> 41.6 dB; 21/32 + 11/32 for TRANS66 -> 51.2 dB)
+// with a Z-first reject loop and pre-scaled M8 + dst LUTs.
+typedef struct sw_wtrans_ctx_s {
+	uint16_t *fb;          /*  0 */
+	const uint32_t *zb;    /*  4 */
+	const byte *src8;      /*  8 */
+	int mask_w;            /* 12 */
+	int mask_h;            /* 16 */
+	int width;             /* 20 */
+	int count;             /* 24 */
+	int iu;                /* 28 */
+	int it;                /* 32 */
+	int iu_step;           /* 36 */
+	int it_step;           /* 40 */
+	uint32_t ikey;         /* 44 */
+	int ikey_step;         /* 48 */
+} sw_wtrans_ctx_t;
+
+sw_wtrans_ctx_t sw_wtrans_ctx;
+uint32_t sw_trans_m8_tab[256];
+uint32_t sw_trans_dst32_33[65536];
+uint32_t sw_trans_dst32_66[65536];
+static qboolean sw_trans_dst32_33_ready;
+static qboolean sw_trans_dst32_66_ready;
+static const sw_image_t *sw_trans_m8_img;
+static int sw_trans_m8_ws;
+
+static void sw_trans_build_dst32(uint32_t *tab, const unsigned w_dst)
+{
+	for (unsigned d = 0; d < 65536u; ++d)
+	{
+		const unsigned r5 = (d >> 11) & 31u;
+		const unsigned g6 = (d >> 5) & 63u;
+		const unsigned b5 = d & 31u;
+		tab[d] = ((g6 * w_dst) << 21) | ((r5 * w_dst) << 11) | (b5 * w_dst);
+	}
+}
+
+extern void sw_world_paint_trans_m8_33_pmmx(void);
+extern void sw_world_paint_trans_m8_66_pmmx(void);
+__asm__(
+	".intel_syntax noprefix\n"
+	".macro SW_WTRANS_M8_KERNEL sym, dst_sym, pfx\n"
+	".p2align 4\n"
+	".globl \\sym\n"
+	"\\sym:\n"
+	"push ebp\n"
+	"push ebx\n"
+	"push esi\n"
+	"push edi\n"
+	"mov edi, DWORD PTR [_sw_wtrans_ctx+0]\n"
+	"mov esi, DWORD PTR [_sw_wtrans_ctx+4]\n"
+	"mov ebx, DWORD PTR [_sw_wtrans_ctx+28]\n"
+	"mov ecx, DWORD PTR [_sw_wtrans_ctx+32]\n"
+	"mov ebp, DWORD PTR [_sw_wtrans_ctx+44]\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"ja \\pfx\\()_rej_enter\n"
+	"\\pfx\\()_px1:\n"
+	"mov eax, ecx\n"
+	"sar eax, 16\n"
+	"and eax, DWORD PTR [_sw_wtrans_ctx+16]\n"
+	"imul eax, DWORD PTR [_sw_wtrans_ctx+20]\n"
+	"mov edx, ebx\n"
+	"sar edx, 16\n"
+	"and edx, DWORD PTR [_sw_wtrans_ctx+12]\n"
+	"add eax, edx\n"
+	"mov edx, DWORD PTR [_sw_wtrans_ctx+8]\n"
+	"movzx eax, BYTE PTR [edx+eax]\n"
+	"mov edx, DWORD PTR [_sw_trans_m8_tab+eax*4]\n"
+	"test edx, edx\n"
+	"jz \\pfx\\()_step1\n"
+	"movzx eax, WORD PTR [edi]\n"
+	"add edx, DWORD PTR [\\dst_sym+eax*4]\n"
+	"shr edx, 5\n"
+	"and edx, 0x07e0f81f\n"
+	"mov eax, edx\n"
+	"shr eax, 16\n"
+	"or eax, edx\n"
+	"mov WORD PTR [edi], ax\n"
+	"\\pfx\\()_step1:\n"
+	"add ebx, DWORD PTR [_sw_wtrans_ctx+36]\n"
+	"add ecx, DWORD PTR [_sw_wtrans_ctx+40]\n"
+	"add ebp, DWORD PTR [_sw_wtrans_ctx+48]\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec DWORD PTR [_sw_wtrans_ctx+24]\n"
+	"jz \\pfx\\()_done\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"jbe \\pfx\\()_px1\n"
+	"\\pfx\\()_rej_enter:\n"
+	"mov eax, DWORD PTR [_sw_wtrans_ctx+48]\n"
+	"mov edx, DWORD PTR [_sw_wtrans_ctx+24]\n"
+	"push edx\n"
+	"\\pfx\\()_rej_loop:\n"
+	"add ebp, eax\n"
+	"add esi, 4\n"
+	"dec edx\n"
+	"jz \\pfx\\()_rej_done\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"ja \\pfx\\()_rej_loop\n"
+	"pop eax\n"
+	"sub eax, edx\n"
+	"mov DWORD PTR [_sw_wtrans_ctx+24], edx\n"
+	"lea edi, [edi+eax*2]\n"
+	"mov edx, eax\n"
+	"imul edx, DWORD PTR [_sw_wtrans_ctx+36]\n"
+	"add ebx, edx\n"
+	"imul eax, DWORD PTR [_sw_wtrans_ctx+40]\n"
+	"add ecx, eax\n"
+	"jmp \\pfx\\()_px1\n"
+	"\\pfx\\()_rej_done:\n"
+	"add esp, 4\n"
+	"\\pfx\\()_done:\n"
+	"pop edi\n"
+	"pop esi\n"
+	"pop ebx\n"
+	"pop ebp\n"
+	"ret\n"
+	".endm\n"
+	"SW_WTRANS_M8_KERNEL _sw_world_paint_trans_m8_33_pmmx, _sw_trans_dst32_33, sw_wtm833\n"
+	"SW_WTRANS_M8_KERNEL _sw_world_paint_trans_m8_66_pmmx, _sw_trans_dst32_66, sw_wtm866\n"
+	".att_syntax prefix\n");
+
+static __attribute__((noinline)) void draw_face_spans_trans_fb(const screen_vertex_t *verts, const int n,
+	const screen_vertex_t *v0, const sw_image_t *image, const float alpha,
+	const float gradient_uz_x, const float gradient_uz_y,
+	const float gradient_vz_x, const float gradient_vz_y,
+	const float gradient_w_x, const float gradient_w_y,
+	const int scan_first, const int scan_last, const int top, const int bottom)
+{
+	const int sa_base = (int)((255u * (unsigned)(int)(alpha * 256.0f + 0.5f)) >> 8);
+	if (sa_base <= 0)
+		return;
+	const int w_src = (sa_base * 32 + 127) / 255;
+	if (w_src <= 0 || w_src >= 32)
+		return;
+	const int w_dst = 32 - w_src;
+	const qboolean is_33 = (w_dst == 22);
+	const qboolean is_66 = (w_dst == 11);
+	if (is_33 && !sw_trans_dst32_33_ready)
+	{
+		sw_trans_build_dst32(sw_trans_dst32_33, 22u);
+		sw_trans_dst32_33_ready = true;
+	}
+	else if (is_66 && !sw_trans_dst32_66_ready)
+	{
+		sw_trans_build_dst32(sw_trans_dst32_66, 11u);
+		sw_trans_dst32_66_ready = true;
+	}
+	const qboolean use_m8_asm = image->src8 != NULL && (is_33 || is_66);
+	if (use_m8_asm && (sw_trans_m8_img != image || sw_trans_m8_ws != w_src))
+	{
+		const uint16_t *const pal = image->pal565;
+		for (int i = 0; i < 256; ++i)
+		{
+			const uint16_t t = pal[i];
+			if (t == 0)
+				sw_trans_m8_tab[i] = 0;
+			else
+				sw_trans_m8_tab[i] =
+					(((uint32_t)((t >> 5) & 63u) * (uint32_t)w_src) << 21) |
+					(((uint32_t)((t >> 11) & 31u) * (uint32_t)w_src) << 11) |
+					((uint32_t)(t & 31u) * (uint32_t)w_src);
+		}
+		sw_trans_m8_img = image;
+		sw_trans_m8_ws = w_src;
+	}
+	const int mask_w = image->width - 1;
+	const int mask_h = image->height - 1;
+	const int iw = image->width;
+	const int face_ikey_step = sw_lrint(gradient_w_x * SW_DEPTH_SCALE);
+	sw_wtrans_ctx.src8 = image->src8;
+	sw_wtrans_ctx.mask_w = mask_w;
+	sw_wtrans_ctx.mask_h = mask_h;
+	sw_wtrans_ctx.width = iw;
+	sw_wtrans_ctx.ikey_step = face_ikey_step;
+
+	const float s_v0_uz = v0->s_over_z * 65536.0f;
+	const float s_guz_x = gradient_uz_x * 65536.0f;
+	const float s_guz_y = gradient_uz_y * 65536.0f;
+	const float s_v0_vz = v0->t_over_z * 65536.0f;
+	const float s_gvz_x = gradient_vz_x * 65536.0f;
+	const float s_gvz_y = gradient_vz_y * 65536.0f;
+	const qboolean flat_z_face = fabsf(gradient_w_x) < 1e-7f;
+	const uint32_t *const dst32_tab = is_33 ? sw_trans_dst32_33 : (is_66 ? sw_trans_dst32_66 : NULL);
+
+	int left_prev = top, left_cur = top;
+	int right_prev = top, right_cur = top;
+	float left_x = 0.0f, right_x = 0.0f, left_slope = 0.0f, right_slope = 0.0f;
+	int left_ix = 0, right_ix = 0, left_istep = 0, right_istep = 0;
+	qboolean edges_fixed = false;
+	int y = scan_first;
+	while (left_cur != bottom && verts[left_cur].y <= (y + 0.5f))
+	{
+		left_prev = left_cur;
+		if (++left_cur == n) left_cur = 0;
+	}
+	while (right_cur != bottom && verts[right_cur].y <= (y + 0.5f))
+	{
+		right_prev = right_cur;
+		if (--right_cur < 0) right_cur = n - 1;
+	}
+	{
+		const screen_vertex_t *lp0 = &verts[left_prev], *lp1 = &verts[left_cur];
+		const screen_vertex_t *rp0 = &verts[right_prev], *rp1 = &verts[right_cur];
+		left_slope = (lp1->y > lp0->y) ? (lp1->x - lp0->x) / (lp1->y - lp0->y) : 0.0f;
+		left_x = lp0->x + (lp1->y > lp0->y ? ((y + 0.5f) - lp0->y) * left_slope : 0.0f);
+		right_slope = (rp1->y > rp0->y) ? (rp1->x - rp0->x) / (rp1->y - rp0->y) : 0.0f;
+		right_x = rp0->x + (rp1->y > rp0->y ? ((y + 0.5f) - rp0->y) * right_slope : 0.0f);
+		edges_fixed = fabsf(left_x) < 16000.0f && fabsf(left_slope) < 8192.0f &&
+			fabsf(right_x) < 16000.0f && fabsf(right_slope) < 8192.0f;
+		if (edges_fixed)
+		{
+			left_ix = sw_lrint(left_x * 65536.0f);
+			left_istep = sw_lrint(left_slope * 65536.0f);
+			right_ix = sw_lrint(right_x * 65536.0f);
+			right_istep = sw_lrint(right_slope * 65536.0f);
+		}
+	}
+	while (y <= scan_last)
+	{
+		if (left_cur == bottom && right_cur == bottom && verts[bottom].y < (y + 0.5f) - 1.0f)
+			break;
+		int phase_last = scan_last;
+		if (left_cur != bottom)
+			phase_last = min(phase_last, sw_ceil_int(verts[left_cur].y - 0.5f) - 1);
+		if (right_cur != bottom)
+			phase_last = min(phase_last, sw_ceil_int(verts[right_cur].y - 0.5f) - 1);
+		if (phase_last < y)
+			phase_last = y;
+		for (; y <= phase_last; ++y)
+		{
+			++sw_stats.bench_world_spans;
+			int xa, xb;
+			if (edges_fixed)
+			{
+				const int min_ix = left_ix < right_ix ? left_ix : right_ix;
+				const int max_ix = left_ix > right_ix ? left_ix : right_ix;
+				xa = ClampI((min_ix + 0x7FFF) >> 16, 0, sw_width - 1);
+				xb = ClampI(((max_ix + 0x7FFF) >> 16) - 1, 0, sw_width - 1);
+				left_ix += left_istep;
+				right_ix += right_istep;
+			}
+			else
+			{
+				xa = ClampI(sw_ceil_int(min(left_x, right_x) - 0.5f), 0, sw_width - 1);
+				xb = ClampI(sw_ceil_int(max(left_x, right_x) - 0.5f) - 1, 0, sw_width - 1);
+				left_x += left_slope;
+				right_x += right_slope;
+			}
+			if (xa > xb)
+				continue;
+			const float y_center = (float)y + 0.5f - v0->y;
+			const float x_center = (float)xa + 0.5f - v0->x;
+			float uz = s_v0_uz + s_guz_x * x_center + s_guz_y * y_center;
+			float vz = s_v0_vz + s_gvz_x * x_center + s_gvz_y * y_center;
+			float w = v0->inverse_z + gradient_w_x * x_center + gradient_w_y * y_center;
+			if (w <= 0.0f)
+				continue;
+			uint16_t *const fb_row = sw_color + (size_t)y * (size_t)sw_width;
+			const uint32_t *const zb_row = sw_depth + (size_t)y * (size_t)sw_width;
+			int x = xa;
+			int remaining = xb - xa + 1;
+			sw_stats.bench_walked_world += (unsigned)remaining;
+			float iz0 = 1.0f / w;
+			float u0 = uz * iz0;
+			float v0b = vz * iz0;
+			while (remaining > 0)
+			{
+				++sw_stats.bench_world_blocks;
+				const int block = flat_z_face ? remaining :
+					(remaining <= SW_WORLD_SPAN_STEP ? remaining : SW_WORLD_SPAN_STEP);
+				int iu = sw_lrint(u0);
+				int it = sw_lrint(v0b);
+				int iu_step, it_step;
+				float w_end = w, uz_next = uz, vz_next = vz, u1 = u0, v1b = v0b;
+				if (flat_z_face)
+				{
+					iu_step = sw_lrint(s_guz_x * iz0);
+					it_step = sw_lrint(s_gvz_x * iz0);
+				}
+				else
+				{
+					const float fblock = (float)block;
+					w_end = w + gradient_w_x * fblock;
+					const float iz1 = 1.0f / max(w_end, 1e-20f);
+					uz_next = uz + s_guz_x * fblock;
+					vz_next = vz + s_gvz_x * fblock;
+					u1 = uz_next * iz1;
+					v1b = vz_next * iz1;
+					if (block == SW_WORLD_SPAN_STEP)
+					{
+						iu_step = sw_lrint((u1 - u0) * (1.0f / (float)SW_WORLD_SPAN_STEP));
+						it_step = sw_lrint((v1b - v0b) * (1.0f / (float)SW_WORLD_SPAN_STEP));
+					}
+					else
+					{
+						const float inv_b = SW_INV_WIDTH(block);
+						iu_step = sw_lrint((u1 - u0) * inv_b);
+						it_step = sw_lrint((v1b - v0b) * inv_b);
+					}
+				}
+				uint32_t ikey = sw_depth_key(w);
+				if (use_m8_asm)
+				{
+					sw_wtrans_ctx.fb = fb_row + x;
+					sw_wtrans_ctx.zb = zb_row + x;
+					sw_wtrans_ctx.count = block;
+					sw_wtrans_ctx.iu = iu;
+					sw_wtrans_ctx.it = it;
+					sw_wtrans_ctx.iu_step = iu_step;
+					sw_wtrans_ctx.it_step = it_step;
+					sw_wtrans_ctx.ikey = ikey;
+					if (is_33)
+						sw_world_paint_trans_m8_33_pmmx();
+					else
+						sw_world_paint_trans_m8_66_pmmx();
+				}
+				else
+				{
+					const uint16_t *const pix = image->pixels;
+					const uint32_t ws = (uint32_t)w_src;
+					const uint32_t wd = (uint32_t)w_dst;
+					for (int i = 0; i < block; ++i)
+					{
+						if (ikey >= zb_row[x + i])
+						{
+							const uint16_t t = pix[((it >> 16) & mask_h) * iw + ((iu >> 16) & mask_w)];
+							if (t != 0)
+							{
+								const uint32_t tp = ((uint32_t)t | ((uint32_t)t << 16)) & 0x07E0F81Fu;
+								const uint32_t dst = fb_row[x + i];
+								const uint32_t dp = dst32_tab != NULL ? dst32_tab[dst] :
+									(((dst | (dst << 16)) & 0x07E0F81Fu) * wd);
+								const uint32_t s = ((tp * ws + dp) >> 5) & 0x07E0F81Fu;
+								fb_row[x + i] = (uint16_t)(s | (s >> 16));
+							}
+						}
+						iu += iu_step;
+						it += it_step;
+						ikey += (uint32_t)face_ikey_step;
+					}
+				}
+				sw_stats.bench_pixels_world += (unsigned)block;
+				x += block;
+				remaining -= block;
+				if (remaining <= 0)
+					break;
+				uz = uz_next;
+				vz = vz_next;
+				u0 = u1;
+				v0b = v1b;
+				w = w_end;
+				if (w <= 0.0f)
+					break;
+			}
+		}
+		if (y > scan_last)
+			break;
+		qboolean left_changed = false, right_changed = false;
+		if (left_cur != bottom && verts[left_cur].y <= (y + 0.5f))
+		{
+			do {
+				left_prev = left_cur;
+				if (++left_cur == n) left_cur = 0;
+			} while (left_cur != bottom && verts[left_cur].y <= (y + 0.5f));
+			const screen_vertex_t *lp0 = &verts[left_prev], *lp1 = &verts[left_cur];
+			left_slope = (lp1->y > lp0->y) ? (lp1->x - lp0->x) / (lp1->y - lp0->y) : 0.0f;
+			left_x = lp0->x + (lp1->y > lp0->y ? ((y + 0.5f) - lp0->y) * left_slope : 0.0f);
+			left_changed = true;
+		}
+		if (right_cur != bottom && verts[right_cur].y <= (y + 0.5f))
+		{
+			do {
+				right_prev = right_cur;
+				if (--right_cur < 0) right_cur = n - 1;
+			} while (right_cur != bottom && verts[right_cur].y <= (y + 0.5f));
+			const screen_vertex_t *rp0 = &verts[right_prev], *rp1 = &verts[right_cur];
+			right_slope = (rp1->y > rp0->y) ? (rp1->x - rp0->x) / (rp1->y - rp0->y) : 0.0f;
+			right_x = rp0->x + (rp1->y > rp0->y ? ((y + 0.5f) - rp0->y) * right_slope : 0.0f);
+			right_changed = true;
+		}
+		if (left_changed || right_changed)
+		{
+			const qboolean was_fixed = edges_fixed;
+			if (was_fixed)
+			{
+				if (!left_changed)
+					left_x = (float)left_ix * (1.0f / 65536.0f);
+				if (!right_changed)
+					right_x = (float)right_ix * (1.0f / 65536.0f);
+			}
+			edges_fixed = fabsf(left_x) < 16000.0f && fabsf(left_slope) < 8192.0f &&
+				fabsf(right_x) < 16000.0f && fabsf(right_slope) < 8192.0f;
+			if (edges_fixed)
+			{
+				if (left_changed || !was_fixed)
+				{
+					left_ix = sw_lrint(left_x * 65536.0f);
+					left_istep = sw_lrint(left_slope * 65536.0f);
+				}
+				if (right_changed || !was_fixed)
+				{
+					right_ix = sw_lrint(right_x * 65536.0f);
+					right_istep = sw_lrint(right_slope * 65536.0f);
+				}
+			}
+		}
+	}
+	++sw_stats.triangles;
+}
+
 static __attribute__((noinline)) void draw_face_spans(const screen_vertex_t *verts, const int n,
 	const sw_image_t *image, const sw_bsp_t *bsp, const dface_t *face,
 	const float texture_min_s, const float texture_min_t,
@@ -3038,6 +3452,32 @@ static __attribute__((noinline)) void draw_face_spans(const screen_vertex_t *ver
 	SW_GRADIENT(s_over_z, gradient_uz_x, gradient_uz_y);
 	SW_GRADIENT(t_over_z, gradient_vz_x, gradient_vz_y);
 	SW_GRADIENT(inverse_z, gradient_w_x, gradient_w_y);
+	// Fast path for fullbright translucent faces (SURF_TRANS33 / SURF_TRANS66
+	// water & warp): skip light gradients, lightmap cache fill, and per-pixel
+	// span_modulate + /255 divides completely.
+	if (face == NULL && alpha < 1.0f && !sw_scan2_active() &&
+		(image->width & (image->width - 1)) == 0 && (image->height & (image->height - 1)) == 0 &&
+		sw_dbg_tag_face < 0 && sw_dbg_tag_y < 0 && sw_dbg_tag_x < 0)
+	{
+		int top = 0, bottom = 0;
+		for (int i = 1; i < n; ++i)
+		{
+			if (verts[i].y < verts[top].y) top = i;
+			if (verts[i].y > verts[bottom].y) bottom = i;
+		}
+		int scan_first = ClampI(sw_ceil_int(verts[top].y - 0.5f), 0, sw_height - 1);
+		int scan_last = ClampI(sw_ceil_int(verts[bottom].y - 0.5f) - 1, 0, sw_height - 1);
+		if (sw_tile_world_pass)
+		{
+			scan_first = max(scan_first, sw_tile_y0);
+			scan_last = min(scan_last, sw_tile_y1 - 1);
+		}
+		if (scan_first <= scan_last)
+			draw_face_spans_trans_fb(verts, n, v0, image, alpha,
+				gradient_uz_x, gradient_uz_y, gradient_vz_x, gradient_vz_y,
+				gradient_w_x, gradient_w_y, scan_first, scan_last, top, bottom);
+		return;
+	}
 	if (light_alias)
 	{
 		gradient_lsz_x = gradient_uz_x; gradient_lsz_y = gradient_uz_y;
@@ -3572,52 +4012,54 @@ static __attribute__((noinline)) void draw_face_spans(const screen_vertex_t *ver
 				{
 					// Preserves the old (255 * alpha_fixed) >> 8 source-alpha scale.
 					const int sa_base = (int)((255u * (unsigned)(int)(alpha * 256.0f + 0.5f)) >> 8);
+					const unsigned dw = (unsigned)(255 - sa_base);
 					for (int i = 0; i < block; ++i, ++x)
-				{
-					const size_t idx = (size_t)x;
-					int tx, ty;
-					if (twist_pow2 && theight_pow2)
 					{
-						tx = (iu >> 16) & mask_w;
-						ty = (it >> 16) & mask_h;
-					}
-					else
-					{
-						const float fu = (float)iu / 65536.0f;
-						const float fv = (float)it / 65536.0f;
-						tx = ((int)floorf(fu) % image->width + image->width) % image->width;
-						ty = ((int)floorf(fv) % image->height + image->height) % image->height;
-					}
-					const uint16_t texel = image->pixels[ty * image->width + tx];
-					const uint16_t lit = span_modulate(texel,
-						light_cache[(int)((unsigned)ilt >> 20) * light_stride + (int)((unsigned)ils >> 20)]);
-					const int sa = lit != 0 ? sa_base : 0;
-					if (sa != 0 && ikey >= zb_row[idx] && (!stripe_checker || ((x >> 1) & 1) == sw_scan_phase))
-					{
-						const uint16_t dst = fb_row[idx];
-						const int dw = 255 - sa;
-						const unsigned lr8 = (lit >> 8) & 0xF8u;
-						const unsigned lg8 = (lit >> 3) & 0xFCu;
-						const unsigned lb8 = (lit << 3) & 0xF8u;
-						const unsigned dr8 = (dst >> 8) & 0xF8u;
-						const unsigned dg8 = (dst >> 3) & 0xFCu;
-						const unsigned db8 = (dst << 3) & 0xF8u;
-						const unsigned r = min(255u, (lr8 * (unsigned)sa + dr8 * (unsigned)dw) / 255u);
-						const unsigned g = min(255u, (lg8 * (unsigned)sa + dg8 * (unsigned)dw) / 255u);
-						const unsigned bb = min(255u, (lb8 * (unsigned)sa + db8 * (unsigned)dw) / 255u);
-						const uint16_t apx = SW_RGB565(r, g, bb);
-						sw_stats.bench_mag_world_alpha += (apx == 0xF81Fu);
-						sw_tag_face_paint_last = face_index;
-						++sw_tag_face_paint_count;
-						fb_row[idx] = apx;
-						if (sa == 255 && alpha >= 1.0f)
+						const size_t idx = (size_t)x;
+						if (sa_base != 0 && ikey >= zb_row[idx] && (!stripe_checker || ((x >> 1) & 1) == sw_scan_phase))
 						{
-							zb_row[idx] = ikey;
-							++sw_stats.depth_writes;
-							++sw_stats.bench_world_zaccepted;
+							int tx, ty;
+							if (twist_pow2 && theight_pow2)
+							{
+								tx = (iu >> 16) & mask_w;
+								ty = (it >> 16) & mask_h;
+							}
+							else
+							{
+								const float fu = (float)iu * (1.0f / 65536.0f);
+								const float fv = (float)it * (1.0f / 65536.0f);
+								tx = ((int)floorf(fu) % image->width + image->width) % image->width;
+								ty = ((int)floorf(fv) % image->height + image->height) % image->height;
+							}
+							const uint16_t texel = image->pixels[ty * image->width + tx];
+							const uint16_t lit = (face == NULL) ? texel : span_modulate(texel,
+								light_cache[(int)((unsigned)ilt >> 20) * light_stride + (int)((unsigned)ils >> 20)]);
+							if (lit != 0)
+							{
+								const uint16_t dst = fb_row[idx];
+								const unsigned lr8 = (lit >> 8) & 0xF8u;
+								const unsigned lg8 = (lit >> 3) & 0xFCu;
+								const unsigned lb8 = (lit << 3) & 0xF8u;
+								const unsigned dr8 = (dst >> 8) & 0xF8u;
+								const unsigned dg8 = (dst >> 3) & 0xFCu;
+								const unsigned db8 = (dst << 3) & 0xF8u;
+								const unsigned r = min(255u, ((lr8 * (unsigned)sa_base + dr8 * dw) * 0x8081u) >> 23);
+								const unsigned g = min(255u, ((lg8 * (unsigned)sa_base + dg8 * dw) * 0x8081u) >> 23);
+								const unsigned bb = min(255u, ((lb8 * (unsigned)sa_base + db8 * dw) * 0x8081u) >> 23);
+								const uint16_t apx = SW_RGB565(r, g, bb);
+								sw_stats.bench_mag_world_alpha += (apx == 0xF81Fu);
+								sw_tag_face_paint_last = face_index;
+								++sw_tag_face_paint_count;
+								fb_row[idx] = apx;
+								if (sa_base == 255 && alpha >= 1.0f)
+								{
+									zb_row[idx] = ikey;
+									++sw_stats.depth_writes;
+									++sw_stats.bench_world_zaccepted;
+								}
+							}
 						}
-					}
-					++sw_stats.bench_pixels_world;
+						++sw_stats.bench_pixels_world;
 						iu += iu_step; it += it_step; ils += ils_step; ilt += ilt_step; ikey += (uint32_t)ikey_step;
 					}
 				}
@@ -3893,8 +4335,8 @@ static void draw_face(const sw_bsp_t *bsp, const int face_index, const vec3_t or
 	// Frustum reject via the baked bounding sphere before any per-vertex
 	// transform/clip/project work. Conservative: the sphere bounds every
 	// packet vertex, so a fully-outside sphere proves no pixel can land on
-	// screen. Undulate/quake faces displace vertices off the packet sphere.
-	if ((flags & (SURF_UNDULATE | SURF_QUAKE)) == 0 && bsp->packets != NULL)
+	// screen. SURF_UNDULATE displaces Z by at most 3.0 units (pad radius by 4).
+	if ((flags & SURF_QUAKE) == 0 && bsp->packets != NULL)
 	{
 		const sw_face_packet_t *pkt = &bsp->packets[face_index];
 		if (pkt->verts != NULL)
@@ -3904,7 +4346,8 @@ static void draw_face(const sw_bsp_t *bsp, const int face_index, const vec3_t or
 				pkt->center[1] + origin[1],
 				pkt->center[2] + origin[2]
 			};
-			if (sphere_outside_frustum(center, pkt->radius))
+			const float pad = (flags & SURF_UNDULATE) ? 4.0f : 0.0f;
+			if (sphere_outside_frustum(center, pkt->radius + pad))
 				return;
 		}
 	}
@@ -4213,7 +4656,7 @@ static void draw_face(const sw_bsp_t *bsp, const int face_index, const vec3_t or
 		sw_tag_report_face(projected, clipped_count, image, face_index, flags);
 	const qboolean tag_this_face = (face_index == sw_dbg_tag_face);
 	if (sw_spans_enabled_frame &&
-		light_width <= SW_LIGHT_CACHE_MAX && light_height <= SW_LIGHT_CACHE_MAX)
+		(lighting_face == NULL || (light_width <= SW_LIGHT_CACHE_MAX && light_height <= SW_LIGHT_CACHE_MAX)))
 		draw_face_spans(projected, clipped_count, image, bsp, lighting_face, minimum_s,
 			minimum_t, light_width, light_height, alpha, face_index,
 			(flags & SURF_ALPHA_TEXTURE) != 0, static_world_fast);
