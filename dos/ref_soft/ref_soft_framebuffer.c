@@ -166,6 +166,7 @@ qboolean SW_FrameBufferInit(void *window)
 		return false;
 	}
 	SW_Clear(SW_RGB565(0, 0, 0));
+	SW_ClearDepthFlush();
 	return true;
 }
 
@@ -257,6 +258,18 @@ static void sw_zero_dwords(uint32_t *dst, size_t count)
 #endif
 }
 
+qboolean sw_depth_clear_pending;
+
+void SW_ClearDepthFlush(void)
+{
+	if (!sw_depth_clear_pending || sw_depth == NULL)
+		return;
+	const uclock_t start = uclock();
+	sw_zero_dwords(sw_depth, (size_t)sw_width * (size_t)sw_height);
+	sw_depth_clear_pending = false;
+	sw_stats.bench_us_clear += (unsigned long long)(uclock() - start);
+}
+
 void SW_Clear(const uint16_t color)
 {
 	const uclock_t start = uclock();
@@ -289,9 +302,19 @@ void SW_Clear(const uint16_t color)
 		sw_zero_dwords(sw_tile_world_depth + (size_t)y0 * (size_t)sw_width,
 			(size_t)(y1 - y0) * (size_t)sw_width);
 		sw_zero_dwords(sw_depth, pixels);
+		sw_depth_clear_pending = false;
 	}
 	else if (!sw_scan2_active())
-		sw_zero_dwords(sw_depth, pixels);
+	{
+		if (!sw_dbg_clear_cyan && !sw_dbg_zcollide && !sw_dbg_zviz && !sw_dbg_zstrict &&
+			sw_dbg_tag_x < 0 && sw_dbg_tag_y < 0 && !sw_dbg_nospan)
+			sw_depth_clear_pending = true;
+		else
+		{
+			sw_zero_dwords(sw_depth, pixels);
+			sw_depth_clear_pending = false;
+		}
+	}
 	else
 	{
 		// Checkerboard stripe-interleave (r_swscan2): only the current-phase
@@ -307,6 +330,7 @@ void SW_Clear(const uint16_t color)
 					zrow[xx + 1] = 0;
 			}
 		}
+		sw_depth_clear_pending = false;
 	}
 	sw_stats.bench_us_clear += (unsigned long long)(uclock() - start);
 }
@@ -321,6 +345,8 @@ void SW_ClearColorFill(void)
 void SW_PutPixel(const int x, const int y, const float depth, const uint16_t color, const byte alpha,
 	const qboolean depth_write, const qboolean additive)
 {
+	if (sw_depth_clear_pending)
+		SW_ClearDepthFlush();
 	// depth is inverse-z (larger = closer); FLT_MAX means "always nearest".
 	if ((unsigned)x >= (unsigned)sw_width || (unsigned)y >= (unsigned)sw_height || depth <= 0.0f)
 		return;

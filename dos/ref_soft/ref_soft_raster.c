@@ -2211,6 +2211,71 @@ static void sw_world_patch_surface(const uint16_t *pixels, const byte stride_shi
 	__asm__ volatile("jmp 1f\n1:" ::: "memory");
 }
 
+static int sw_cover_first_open;
+static int sw_cover_last_open;
+static qboolean sw_world_all_pow2;
+
+static qboolean sw_cover_row_full(const int y)
+{
+	const uint32_t *const row = sw_covermask[y];
+	const int full_words = sw_width >> 5;
+	for (int w = 0; w < full_words; ++w)
+		if (row[w] != 0xFFFFFFFFu)
+			return false;
+	const int rem = sw_width & 31;
+	if (rem != 0)
+	{
+		const uint32_t mask = sw_lowmask_tab[rem];
+		if ((row[full_words] & mask) != mask)
+			return false;
+	}
+	return true;
+}
+
+static void sw_cover_advance_open(void)
+{
+	while (sw_cover_first_open <= sw_cover_last_open && sw_cover_row_full(sw_cover_first_open))
+		++sw_cover_first_open;
+	while (sw_cover_last_open >= sw_cover_first_open && sw_cover_row_full(sw_cover_last_open))
+		--sw_cover_last_open;
+}
+
+static void sw_clear_uncovered_depth(void)
+{
+	if (sw_cover_first_open > sw_cover_last_open)
+		return;
+	const int words_per_row = (sw_width + 31) >> 5;
+	for (int y = sw_cover_first_open; y <= sw_cover_last_open; ++y)
+	{
+		const uint32_t *const cw = sw_covermask[y];
+		uint32_t *const zrow = sw_depth + (size_t)y * (size_t)sw_width;
+		for (int w = 0; w < words_per_row; ++w)
+		{
+			const uint32_t inv = ~cw[w];
+			if (inv == 0)
+				continue;
+			const int x0 = w << 5;
+			if (inv == 0xFFFFFFFFu)
+			{
+				const int n = min(32, sw_width - x0);
+				for (int k = 0; k < n; ++k)
+					zrow[x0 + k] = 0;
+			}
+			else
+			{
+				uint32_t m = inv;
+				while (m != 0)
+				{
+					const int b = __builtin_ctz(m);
+					if (x0 + b < sw_width)
+						zrow[x0 + b] = 0;
+					m &= m - 1u;
+				}
+			}
+		}
+	}
+}
+
 static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t *verts, const int n,
 	const screen_vertex_t *v0, const sw_surf_entry_t *surf, const int surf_mip,
 	const float texture_min_s, const float texture_min_t,
@@ -2780,6 +2845,8 @@ phase_advance:
 			}
 		}
 	}
+	if (ftb_mask)
+		sw_cover_advance_open();
 	++sw_stats.triangles;
 }
 
@@ -2827,10 +2894,14 @@ static __attribute__((noinline)) void draw_face_spans(const screen_vertex_t *ver
 	if (sw_world_ftb_mask_active && alpha >= 1.0f && !alpha_test &&
 		sw_dbg_tag_face < 0 && sw_dbg_tag_y < 0)
 	{
-		const int first_x = sw_floor_int(max(0.0f, min(minx - 1.0f, (float)(sw_width - 1))));
-		const int last_x = sw_ceil_int(max(0.0f, min(maxx + 1.0f, (float)(sw_width - 1))));
+		if (sw_cover_first_open > sw_cover_last_open)
+			return;
 		const int first_y = sw_floor_int(max(0.0f, min(miny - 1.0f, (float)(sw_height - 1))));
 		const int last_y = sw_ceil_int(max(0.0f, min(maxy + 1.0f, (float)(sw_height - 1))));
+		if (last_y < sw_cover_first_open || first_y > sw_cover_last_open)
+			return;
+		const int first_x = sw_floor_int(max(0.0f, min(minx - 1.0f, (float)(sw_width - 1))));
+		const int last_x = sw_ceil_int(max(0.0f, min(maxx + 1.0f, (float)(sw_width - 1))));
 		const int first_word = first_x >> 5, last_word = last_x >> 5;
 		const uint32_t m0 = 0xFFFFFFFFu << (first_x & 31);
 		const uint32_t m1 = 0xFFFFFFFFu >> (31 - (last_x & 31));
@@ -4367,6 +4438,9 @@ void SW_RasterSky(const refdef_t *fd)
 		minimum_y = max(minimum_y, sw_tile_y0);
 		maximum_y = min(maximum_y, sw_tile_y1);
 	}
+	else if (sw_world_model != NULL && sw_world_model->bsp != NULL &&
+		!sw_scan2_active() && sw_cover_first_open > sw_cover_last_open)
+		return;
 	if (sw_width <= 0 || sw_height <= 0 || (size_t)sw_width > SIZE_MAX / (size_t)sw_height ||
 		(size_t)sw_width * (size_t)sw_height > SIZE_MAX / sizeof(*sky_cache))
 		return;
@@ -4616,8 +4690,8 @@ static byte mark_visible_nodes(const sw_bsp_t *bsp, const int node_index)
 static void draw_world_node_ftb(const sw_bsp_t *bsp, const int node_index, const vec3_t vieworg,
 	const byte *visible_faces, const int entity_frame)
 {
-	if (node_index < 0 || !sw_visible_nodes[node_index])
-		return; // leaf or PVS-empty subtree
+	if (node_index < 0 || !sw_visible_nodes[node_index] || sw_cover_first_open > sw_cover_last_open)
+		return; // leaf, PVS-empty subtree, or viewport 100% covered
 	// Frustum pruning: the node bbox sphere bounds the whole subtree, so a
 	// fully-outside node cannot contribute a visible face. Pruning here
 	// skips the recursion, every descendant draw_face entry, and its
@@ -4639,6 +4713,8 @@ static void draw_world_node_ftb(const sw_bsp_t *bsp, const int node_index, const
 		LittleFloat(plane->dist);
 	const int side = distance < 0.0f ? 1 : 0;
 	draw_world_node_ftb(bsp, LittleLong(node->children[side]), vieworg, visible_faces, entity_frame);
+	if (sw_cover_first_open > sw_cover_last_open)
+		return;
 	const int first = little_ushort(node->firstface);
 	const int count = little_ushort(node->numfaces);
 	for (int i = 0; i < count; ++i)
@@ -4648,9 +4724,36 @@ static void draw_world_node_ftb(const sw_bsp_t *bsp, const int node_index, const
 		{
 			const vec3_t zero = { 0.0f, 0.0f, 0.0f };
 			draw_face(bsp, index, zero, entity_frame);
+			if (sw_cover_first_open > sw_cover_last_open)
+				return;
 		}
 	}
 	draw_world_node_ftb(bsp, LittleLong(node->children[side ^ 1]), vieworg, visible_faces, entity_frame);
+}
+
+static qboolean sw_bsp_check_all_pow2(const sw_bsp_t *bsp)
+{
+	static const sw_bsp_t *checked_bsp;
+	if (checked_bsp == bsp)
+		return sw_world_all_pow2;
+	checked_bsp = bsp;
+	sw_world_all_pow2 = true;
+	if (bsp == NULL || bsp->texinfo_images == NULL)
+	{
+		sw_world_all_pow2 = false;
+		return false;
+	}
+	for (int i = 0; i < bsp->num_texinfo; ++i)
+	{
+		const sw_image_t *img = bsp->texinfo_images[i];
+		if (img != NULL && (((img->width & (img->width - 1)) != 0) ||
+			((img->height & (img->height - 1)) != 0)))
+		{
+			sw_world_all_pow2 = false;
+			break;
+		}
+	}
+	return sw_world_all_pow2;
 }
 
 void SW_RasterWorld(const refdef_t *fd)
@@ -4659,6 +4762,8 @@ void SW_RasterWorld(const refdef_t *fd)
 		return;
 	sw_tile_world_pass = sw_tile_bands > 0;
 	memset(sw_covermask, 0, (size_t)sw_height * sizeof(sw_covermask[0]));
+	sw_cover_first_open = 0;
+	sw_cover_last_open = sw_height - 1;
 	// Per-face stores are keyed by face index into this BSP; invalidate all of
 	// them when the world changes so a new map cannot reuse stale light.
 	if (sw_face_light_world != sw_world_model->bsp)
@@ -10714,6 +10819,21 @@ int SW_RenderFrame(const refdef_t *fd)
 	setup_view(fd);
 	if (fd->rdflags & RDF_NOWORLDMODEL)
 		SW_ClearColorFill();
+	static cvar_t *sw_spans_chk;
+	if (sw_spans_chk == NULL)
+		sw_spans_chk = sw_ri.Cvar_Get("r_swspans", "1", 0);
+	const qboolean spans_on = sw_spans_chk == NULL || sw_spans_chk->value != 0.0f;
+	const qboolean sparse_zclear = sw_depth_clear_pending && spans_on &&
+		!(fd->rdflags & RDF_NOWORLDMODEL) && sw_world_model != NULL &&
+		sw_world_model->bsp != NULL && sw_world_model->bsp->submodels != NULL &&
+		sw_world_model->bsp->num_submodels > 0 &&
+		fd->x == 0 && fd->y == 0 && fd->width == sw_width && fd->height == sw_height &&
+		sw_tile_bands == 0 && !sw_scan2_active() && !sw_dbg_nospan &&
+		sw_bsp_check_all_pow2(sw_world_model->bsp);
+	if (sparse_zclear)
+		sw_depth_clear_pending = false;
+	else
+		SW_ClearDepthFlush();
 	const uclock_t frame_start = uclock();
 	uclock_t mark = frame_start;
 	sw_tile_update();
@@ -10725,6 +10845,13 @@ int SW_RenderFrame(const refdef_t *fd)
 	{
 		const uclock_t next = uclock();
 		sw_stats.bench_us_world += (unsigned long long)(next - mark);
+		mark = next;
+	}
+	if (sparse_zclear)
+	{
+		sw_clear_uncovered_depth();
+		const uclock_t next = uclock();
+		sw_stats.bench_us_clear += (unsigned long long)(next - mark);
 		mark = next;
 	}
 	SW_RasterSky(fd);

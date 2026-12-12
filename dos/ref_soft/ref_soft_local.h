@@ -256,6 +256,8 @@ void SW_TagProbe(const char *where);
 qboolean SW_FrameBufferInit(void *window);
 void SW_FrameBufferShutdown(void);
 void SW_Clear(uint16_t color);
+void SW_ClearDepthFlush(void);
+extern qboolean sw_depth_clear_pending;
 void SW_Present(void);
 // B2: the internal framebuffer and all textures are RGB565. SW_RGB565 packs
 // a pixel; transparent texels are encoded as 0x0000 (opaque pure black is
