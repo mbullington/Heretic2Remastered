@@ -242,6 +242,21 @@ void SW_TagProbe(const char *where)
 		sw_stats.bench_frames, sw_depth[index], sw_color[index]);
 }
 
+static void sw_zero_dwords(uint32_t *dst, size_t count)
+{
+#if defined(__i386__) && defined(__GNUC__)
+	__asm__ volatile(
+		"xorl %%eax, %%eax\n"
+		"cld\n"
+		"rep stosl\n"
+		: "+D"(dst), "+c"(count)
+		:
+		: "eax", "cc", "memory");
+#else
+	memset(dst, 0, count * sizeof(*dst));
+#endif
+}
+
 void SW_Clear(const uint16_t color)
 {
 	const uclock_t start = uclock();
@@ -271,12 +286,12 @@ void SW_Clear(const uint16_t color)
 		const int band_h = (sw_height + sw_tile_bands - 1) / sw_tile_bands;
 		const int y0 = sw_tile_phase * band_h;
 		const int y1 = y0 + band_h < sw_height ? y0 + band_h : sw_height;
-		memset(sw_tile_world_depth + (size_t)y0 * (size_t)sw_width, 0,
-			(size_t)(y1 - y0) * (size_t)sw_width * sizeof(*sw_tile_world_depth));
-		memset(sw_depth, 0, pixels * sizeof(*sw_depth));
+		sw_zero_dwords(sw_tile_world_depth + (size_t)y0 * (size_t)sw_width,
+			(size_t)(y1 - y0) * (size_t)sw_width);
+		sw_zero_dwords(sw_depth, pixels);
 	}
 	else if (!sw_scan2_active())
-		memset(sw_depth, 0, pixels * sizeof(*sw_depth));
+		sw_zero_dwords(sw_depth, pixels);
 	else
 	{
 		// Checkerboard stripe-interleave (r_swscan2): only the current-phase
@@ -385,6 +400,55 @@ static const uint16_t *sw_blend_lut_find(const uint32_t key)
 	return NULL;
 }
 
+#if defined(__i386__) && defined(__GNUC__)
+static void sw_blend_lut_build_mmx(uint16_t *out, const uint16_t *rgmap, const uint16_t bmap[32])
+{
+	int count = 2048;
+	__asm__ volatile(
+		".intel_syntax noprefix\n"
+		"1:\n"
+		"movzx eax, WORD PTR [%1]\n"
+		"mov edx, eax\n"
+		"shl eax, 16\n"
+		"or eax, edx\n"
+		"movd mm7, eax\n"
+		"punpckldq mm7, mm7\n"
+		"movq mm0, QWORD PTR [%2+0]\n"
+		"por mm0, mm7\n"
+		"movq QWORD PTR [%0+0], mm0\n"
+		"movq mm1, QWORD PTR [%2+8]\n"
+		"por mm1, mm7\n"
+		"movq QWORD PTR [%0+8], mm1\n"
+		"movq mm2, QWORD PTR [%2+16]\n"
+		"por mm2, mm7\n"
+		"movq QWORD PTR [%0+16], mm2\n"
+		"movq mm3, QWORD PTR [%2+24]\n"
+		"por mm3, mm7\n"
+		"movq QWORD PTR [%0+24], mm3\n"
+		"movq mm4, QWORD PTR [%2+32]\n"
+		"por mm4, mm7\n"
+		"movq QWORD PTR [%0+32], mm4\n"
+		"movq mm5, QWORD PTR [%2+40]\n"
+		"por mm5, mm7\n"
+		"movq QWORD PTR [%0+40], mm5\n"
+		"movq mm6, QWORD PTR [%2+48]\n"
+		"por mm6, mm7\n"
+		"movq QWORD PTR [%0+48], mm6\n"
+		"movq mm0, QWORD PTR [%2+56]\n"
+		"por mm0, mm7\n"
+		"movq QWORD PTR [%0+56], mm0\n"
+		"add %1, 2\n"
+		"add %0, 64\n"
+		"dec %3\n"
+		"jnz 1b\n"
+		"emms\n"
+		".att_syntax prefix\n"
+		: "+D"(out), "+S"(rgmap), "+b"(bmap), "+c"(count)
+		:
+		: "eax", "edx", "cc", "memory");
+}
+#endif
+
 static const uint16_t *sw_blend_lut_build(const uint32_t key, const uint16_t bmap[32])
 {
 	const unsigned stamp = sw_blend_lut_stamp;
@@ -402,9 +466,13 @@ static const uint16_t *sw_blend_lut_build(const uint32_t key, const uint16_t bma
 		if (sw_blend_lut[victim].values == NULL)
 			return NULL;
 	}
+#if defined(__i386__) && defined(__GNUC__)
+	sw_blend_lut_build_mmx(sw_blend_lut[victim].values, sw_blend_rgmap, bmap);
+#else
 	for (unsigned destination = 0; destination < 65536u; ++destination)
 		sw_blend_lut[victim].values[destination] = (uint16_t)(
 			sw_blend_rgmap[destination >> 5] | bmap[destination & 31u]);
+#endif
 	sw_blend_lut[victim].key = key;
 	sw_blend_lut[victim].stamp = stamp;
 	++sw_stats.bench_blend_lut_builds;

@@ -9832,6 +9832,148 @@ static inline uint16_t sw_rgb565_add_sat(const uint16_t dst, const uint32_t rb_a
 	return (uint16_t)(s_rb | s_g);
 }
 
+typedef struct sw_pt_ctx_s {
+	uint16_t *dst;          /*  0 */
+	const uint32_t *zbr;    /*  4 */
+	const uint16_t *srow;   /*  8 */
+	uint32_t key;           /* 12 */
+	int count;              /* 16 */
+} sw_pt_ctx_t;
+
+typedef char sw_pt_ctx_size_check[sizeof(sw_pt_ctx_t) == 20 ? 1 : -1];
+sw_pt_ctx_t sw_pt_ctx;
+uint16_t sw_pt_lut[256]; // [0..31]=sr, [32..95]=sg, [96..127]=sb, [128..159]=dr, [160..223]=dg, [224..255]=db
+extern void sw_pt_blend_row_pmmx(void);
+
+__asm__(
+	".intel_syntax noprefix\n"
+	".p2align 4\n"
+	".globl _sw_pt_blend_row_pmmx\n"
+	"_sw_pt_blend_row_pmmx:\n"
+	"push ebp\n"
+	"push ebx\n"
+	"push esi\n"
+	"push edi\n"
+	"sub esp, 12\n"
+	"mov edi, DWORD PTR [_sw_pt_ctx+0]\n"
+	"mov esi, DWORD PTR [_sw_pt_ctx+4]\n"
+	"mov ebx, DWORD PTR [_sw_pt_ctx+8]\n"
+	"mov ebp, DWORD PTR [_sw_pt_ctx+12]\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"ja sw_ptb_rej_enter\n"
+	"sw_ptb_px1:\n"
+	"movzx edx, WORD PTR [ebx]\n"
+	"test edx, edx\n"
+	"jz sw_ptb_step1\n"
+	"movzx ecx, WORD PTR [edi]\n"
+	"mov DWORD PTR [esp+0], edx\n"
+	"mov DWORD PTR [esp+4], ecx\n"
+	"mov eax, edx\n"
+	"shr eax, 11\n"
+	"movzx eax, WORD PTR [_sw_pt_lut+eax*2]\n"
+	"shr ecx, 11\n"
+	"movzx edx, WORD PTR [_sw_pt_lut+256+ecx*2]\n"
+	"add eax, edx\n"
+	"mov edx, eax\n"
+	"shr edx, 8\n"
+	"add eax, edx\n"
+	"shr eax, 8\n"
+	"shl eax, 11\n"
+	"mov DWORD PTR [esp+8], eax\n"
+	"mov edx, DWORD PTR [esp+0]\n"
+	"shr edx, 5\n"
+	"and edx, 63\n"
+	"movzx eax, WORD PTR [_sw_pt_lut+64+edx*2]\n"
+	"mov ecx, DWORD PTR [esp+4]\n"
+	"shr ecx, 5\n"
+	"and ecx, 63\n"
+	"movzx edx, WORD PTR [_sw_pt_lut+320+ecx*2]\n"
+	"add eax, edx\n"
+	"mov edx, eax\n"
+	"shr edx, 8\n"
+	"add eax, edx\n"
+	"shr eax, 8\n"
+	"shl eax, 5\n"
+	"or DWORD PTR [esp+8], eax\n"
+	"mov edx, DWORD PTR [esp+0]\n"
+	"and edx, 31\n"
+	"movzx eax, WORD PTR [_sw_pt_lut+192+edx*2]\n"
+	"mov ecx, DWORD PTR [esp+4]\n"
+	"and ecx, 31\n"
+	"movzx edx, WORD PTR [_sw_pt_lut+448+ecx*2]\n"
+	"add eax, edx\n"
+	"mov edx, eax\n"
+	"shr edx, 8\n"
+	"add eax, edx\n"
+	"shr eax, 8\n"
+	"or eax, DWORD PTR [esp+8]\n"
+	"mov WORD PTR [edi], ax\n"
+	"sw_ptb_step1:\n"
+	"add ebx, 2\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec DWORD PTR [_sw_pt_ctx+16]\n"
+	"jz sw_ptb_done\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"jbe sw_ptb_px1\n"
+	"sw_ptb_rej_enter:\n"
+	"mov ecx, DWORD PTR [_sw_pt_ctx+16]\n"
+	"sw_ptb_rej4:\n"
+	"cmp ecx, 4\n"
+	"jl sw_ptb_rej1\n"
+	"cmp DWORD PTR [esi+0], ebp\n"
+	"jbe sw_ptb_to_px1\n"
+	"cmp DWORD PTR [esi+4], ebp\n"
+	"jbe sw_ptb_to_px1_1\n"
+	"cmp DWORD PTR [esi+8], ebp\n"
+	"jbe sw_ptb_to_px1_2\n"
+	"cmp DWORD PTR [esi+12], ebp\n"
+	"jbe sw_ptb_to_px1_3\n"
+	"add ebx, 8\n"
+	"add edi, 8\n"
+	"add esi, 16\n"
+	"sub ecx, 4\n"
+	"jnz sw_ptb_rej4\n"
+	"jmp sw_ptb_done\n"
+	"sw_ptb_to_px1_3:\n"
+	"add ebx, 6\n"
+	"add edi, 6\n"
+	"add esi, 12\n"
+	"sub ecx, 3\n"
+	"mov DWORD PTR [_sw_pt_ctx+16], ecx\n"
+	"jmp sw_ptb_px1\n"
+	"sw_ptb_to_px1_2:\n"
+	"add ebx, 4\n"
+	"add edi, 4\n"
+	"add esi, 8\n"
+	"sub ecx, 2\n"
+	"mov DWORD PTR [_sw_pt_ctx+16], ecx\n"
+	"jmp sw_ptb_px1\n"
+	"sw_ptb_to_px1_1:\n"
+	"add ebx, 2\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec ecx\n"
+	"sw_ptb_to_px1:\n"
+	"mov DWORD PTR [_sw_pt_ctx+16], ecx\n"
+	"jmp sw_ptb_px1\n"
+	"sw_ptb_rej1:\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"jbe sw_ptb_to_px1\n"
+	"add ebx, 2\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec ecx\n"
+	"jnz sw_ptb_rej1\n"
+	"sw_ptb_done:\n"
+	"add esp, 12\n"
+	"pop edi\n"
+	"pop esi\n"
+	"pop ebx\n"
+	"pop ebp\n"
+	"ret\n"
+	".att_syntax prefix\n");
+
 static void draw_particle(const particle_t *particle, const qboolean additive)
 {
 	int x, y;
@@ -9843,6 +9985,11 @@ static void draw_particle(const particle_t *particle, const qboolean additive)
 	if (!isfinite(projected_radius))
 		return;
 	const int radius = ClampI((int)min(projected_radius, 16.0f), 1, 16);
+	if (x + radius < 0 || x - radius >= sw_width || y + radius < 0 || y - radius >= sw_height)
+	{
+		++sw_stats.particles;
+		return;
+	}
 	if (sw_dbg_tag_x >= 0 && sw_dbg_tag_x >= x - radius && sw_dbg_tag_x <= x + radius &&
 		sw_dbg_tag_y >= y - radius && sw_dbg_tag_y <= y + radius)
 		sw_ri.Con_Printf(PRINT_ALL, "tagxy particle bf=%u at=%d,%d r=%d add=%d type=%d iz=%g\n",
@@ -9949,71 +10096,99 @@ static void draw_particle(const particle_t *particle, const qboolean additive)
 			sw_flex_lut_init();
 		const uint32_t key = (depth > 1e30f) ? 0xFFFFFFFFu : sw_depth_key(depth);
 		const byte quad_alpha_const = color.a;
-		const byte *const rlut = sw_flex5lut[color.r + (color.r >> 7)];
-		const byte *const glut = sw_flex6lut[color.g + (color.g >> 7)];
-		const byte *const blut = sw_flex5lut[color.b + (color.b >> 7)];
+		if (quad_alpha_const == 0)
+		{
+			sw_stats.texture_particles += (type_index >= 22 && type_index < 36) ? 2 : 1;
+			++sw_stats.particles;
+			return;
+		}
+		const int cr = color.r + (color.r >> 7);
+		const int cg = color.g + (color.g >> 7);
+		const int cb = color.b + (color.b >> 7);
+		const byte *const rlut = sw_flex5lut[cr];
+		const byte *const glut = sw_flex6lut[cg];
+		const byte *const blut = sw_flex5lut[cb];
+		const uint16_t *const rhi = sw_flex5r_hi[cr];
+		const uint16_t *const gmid = sw_flex6g_mid[cg];
 		const unsigned aw = quad_alpha_const, dw = 255u - quad_alpha_const;
 		const byte *const rowcounts = sw_pt_rowcount_of(stamp, radius);
-		for (int py = -radius; py < radius; ++py)
+		const int py0 = max(-radius, -y);
+		const int py1 = min(radius - 1, sw_height - 1 - y);
+		const int px0 = max(-radius, -x);
+		const int px1 = min(radius - 1, sw_width - 1 - x);
+		if (py0 <= py1 && px0 <= px1)
 		{
-			sw_stats.bench_part_px_tex += additive ? (unsigned)(2 * radius) :
-				(quad_alpha_const != 0 ? (unsigned)rowcounts[py] : 0u);
-			sw_stats.bench_part_px_add += additive ? (unsigned)(2 * radius) : 0u;
-			const int dy = y + py;
-			if ((unsigned)dy >= (unsigned)sw_height)
-				continue;
-			if (quad_alpha_const == 0)
-				continue;
-			const int px0 = max(-radius, -x);
-			const int px1 = min(radius - 1, sw_width - 1 - x);
-			uint16_t *const dst = sw_color + (size_t)dy * (size_t)sw_width + x;
-			const uint32_t *const zbr = sw_depth + (size_t)dy * (size_t)sw_width + x;
-			const uint16_t *const srow = stamp + (py + radius) * (radius * 2) + radius;
+			const int row_cnt = px1 - px0 + 1;
 			if (additive)
 			{
-				for (int px = px0; px <= px1; ++px)
+				for (int py = py0; py <= py1; ++py)
 				{
-					if (zbr[px] > key)
-						continue;
-					const uint16_t source = srow[px];
-					if (source == 0)
-						continue;
-					const uint32_t rb_add = ((uint32_t)rlut[(source >> 11) & 31u] << 11) |
-						(uint32_t)blut[source & 31u];
-					const uint32_t g_add = (uint32_t)glut[(source >> 5) & 63u] << 5;
-					dst[px] = sw_rgb565_add_sat(dst[px], rb_add, g_add);
+					sw_stats.bench_part_px_tex += (unsigned)(2 * radius);
+					sw_stats.bench_part_px_add += (unsigned)(2 * radius);
+					const int dy = y + py;
+					uint16_t *const dst = sw_color + (size_t)dy * (size_t)sw_width + x;
+					const uint32_t *const zbr = sw_depth + (size_t)dy * (size_t)sw_width + x;
+					const uint16_t *const srow = stamp + (py + radius) * (radius * 2) + radius;
+					for (int px = px0; px <= px1; ++px)
+					{
+						if (zbr[px] > key)
+							continue;
+						const uint16_t source = srow[px];
+						if (source == 0)
+							continue;
+						const uint32_t rb_add = ((uint32_t)rhi[(source >> 11) & 31u]) |
+							(uint32_t)blut[source & 31u];
+						const uint32_t g_add = (uint32_t)gmid[(source >> 5) & 63u];
+						dst[px] = sw_rgb565_add_sat(dst[px], rb_add, g_add);
+					}
 				}
 			}
 			else if (quad_alpha_const == 255)
 			{
-				for (int px = px0; px <= px1; ++px)
+				for (int py = py0; py <= py1; ++py)
 				{
-					if (zbr[px] > key)
-						continue;
-					const uint16_t source = srow[px];
-					if (source == 0)
-						continue;
-					dst[px] = (uint16_t)((rlut[(source >> 11) & 31u] << 11) |
-						(glut[(source >> 5) & 63u] << 5) | blut[source & 31u]);
+					sw_stats.bench_part_px_tex += (unsigned)rowcounts[py];
+					const int dy = y + py;
+					uint16_t *const dst = sw_color + (size_t)dy * (size_t)sw_width + x;
+					const uint32_t *const zbr = sw_depth + (size_t)dy * (size_t)sw_width + x;
+					const uint16_t *const srow = stamp + (py + radius) * (radius * 2) + radius;
+					for (int px = px0; px <= px1; ++px)
+					{
+						if (zbr[px] > key)
+							continue;
+						const uint16_t source = srow[px];
+						if (source == 0)
+							continue;
+						dst[px] = (uint16_t)(rhi[(source >> 11) & 31u] |
+							gmid[(source >> 5) & 63u] | blut[source & 31u]);
+					}
 				}
 			}
 			else
 			{
-				for (int px = px0; px <= px1; ++px)
+				for (int c = 0; c < 32; ++c)
 				{
-					if (zbr[px] > key)
-						continue;
-					const uint16_t source = srow[px];
-					if (source == 0)
-						continue;
-					const unsigned mr = rlut[(source >> 11) & 31u];
-					const unsigned mg = glut[(source >> 5) & 63u];
-					const unsigned mb = blut[source & 31u];
-					const uint16_t d = dst[px];
-					const unsigned r = ((mr * aw + ((unsigned)(d >> 11) & 31u) * dw) * 0x8081u) >> 23;
-					const unsigned g = ((mg * aw + ((unsigned)(d >> 5) & 63u) * dw) * 0x8081u) >> 23;
-					const unsigned b = ((mb * aw + (unsigned)(d & 31u) * dw) * 0x8081u) >> 23;
-					dst[px] = (uint16_t)((r << 11) | (g << 5) | b);
+					sw_pt_lut[c] = (uint16_t)((unsigned)rlut[c] * aw + 1u);
+					sw_pt_lut[96 + c] = (uint16_t)((unsigned)blut[c] * aw + 1u);
+					sw_pt_lut[128 + c] = (uint16_t)((unsigned)c * dw);
+					sw_pt_lut[224 + c] = (uint16_t)((unsigned)c * dw);
+				}
+				for (int c = 0; c < 64; ++c)
+				{
+					sw_pt_lut[32 + c] = (uint16_t)((unsigned)glut[c] * aw + 1u);
+					sw_pt_lut[160 + c] = (uint16_t)((unsigned)c * dw);
+				}
+				sw_pt_ctx.key = key;
+				for (int py = py0; py <= py1; ++py)
+				{
+					sw_stats.bench_part_px_tex += (unsigned)rowcounts[py];
+					const int dy = y + py;
+					const size_t row_off = (size_t)dy * (size_t)sw_width + (size_t)(x + px0);
+					sw_pt_ctx.dst = sw_color + row_off;
+					sw_pt_ctx.zbr = sw_depth + row_off;
+					sw_pt_ctx.srow = stamp + (py + radius) * (radius * 2) + (px0 + radius);
+					sw_pt_ctx.count = row_cnt;
+					sw_pt_blend_row_pmmx();
 				}
 			}
 		}
