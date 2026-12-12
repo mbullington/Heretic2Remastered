@@ -39,14 +39,20 @@ typedef enum sw_image_kind_e {
 	SW_IMAGE_SPRITE
 } sw_image_kind_t;
 
+#define SW_MIP_LEVELS 4
+
 typedef struct image_s {
 	char name[MAX_QPATH];
 	int width;
 	int height;
 	int num_frames;
 	uint16_t *pixels;
-	// Original M8 index texels and their packed RGB565 palette.
-	byte *src8;           // NULL for M32 and generated images
+	// Original M8 index texels (all mip levels) and their packed RGB565 palette.
+	byte *src8;           // NULL for M32 and generated images (alias of mip_src8[0])
+	byte *mip_src8[SW_MIP_LEVELS];
+	int mip_width[SW_MIP_LEVELS];
+	int mip_height[SW_MIP_LEVELS];
+	int num_mips;
 	uint16_t pal565[256];
 	qboolean has_alpha;
 	qboolean no_zero_texel;    // E-D: provably no 0x0000 texels => skip colorkey test

@@ -146,7 +146,32 @@ static sw_image_t *load_m8(const char *name, const sw_image_kind_t kind)
 		image->no_zero_texel = !has_zero;
 		image->src8 = malloc((size_t)width * (size_t)height);
 		if (image->src8 != NULL)
+		{
 			memcpy(image->src8, indices, (size_t)width * (size_t)height);
+			image->mip_src8[0] = image->src8;
+			image->mip_width[0] = (int)width;
+			image->mip_height[0] = (int)height;
+			image->num_mips = 1;
+			for (int m = 1; m < SW_MIP_LEVELS; ++m)
+			{
+				const uint mw = LittleLong(mip->width[m]);
+				const uint mh = LittleLong(mip->height[m]);
+				const uint moff = LittleLong(mip->offsets[m]);
+				const uint exp_w = max(1u, width >> m);
+				const uint exp_h = max(1u, height >> m);
+				if (mw != exp_w || mh != exp_h || moff == 0 ||
+					(size_t)mw > SIZE_MAX / mh || !range_valid(length, moff, (size_t)mw * mh))
+					break;
+				byte *mdata = malloc((size_t)mw * (size_t)mh);
+				if (mdata == NULL)
+					break;
+				memcpy(mdata, (const byte *)file + moff, (size_t)mw * (size_t)mh);
+				image->mip_src8[m] = mdata;
+				image->mip_width[m] = (int)mw;
+				image->mip_height[m] = (int)mh;
+				image->num_mips = m + 1;
+			}
+		}
 		for (int i = 0; i < 256; ++i)
 			image->pal565[i] = ((kind == SW_IMAGE_SPRITE || kind == SW_IMAGE_SKIN) && i == 255)
 				? 0 : sw_pack_texel(mip->palette[i].r, mip->palette[i].g, mip->palette[i].b, 255);
@@ -259,6 +284,8 @@ void SW_ImageShutdown(void)
 	{
 		free(sw_images[i].pixels);
 		free(sw_images[i].src8);
+		for (int m = 1; m < SW_MIP_LEVELS; ++m)
+			free(sw_images[i].mip_src8[m]);
 	}
 	memset(sw_images, 0, sizeof(sw_images));
 	sw_num_images = 0;
