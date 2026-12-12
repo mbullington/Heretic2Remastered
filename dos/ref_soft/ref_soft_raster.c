@@ -3885,6 +3885,14 @@ void SW_RasterSky(const refdef_t *fd)
 		while (x < maximum_x)
 		{
 			const int block = min(SW_SPAN_STEP - (x & (SW_SPAN_STEP - 1)), maximum_x - x);
+			if ((x & 31) == 0 && block == 32 && cw[x >> 5] == 0xFFFFFFFFu)
+			{
+				direction[0] += step[0] * 32.0f;
+				direction[1] += step[1] * 32.0f;
+				direction[2] += step[2] * 32.0f;
+				x += 32;
+				continue;
+			}
 			// Exact coordinates at both block endpoints; if the whole block stays
 			// on one sky face, s/t step linearly inside it. Mixed-face blocks fall
 			// back to exact per-pixel classification (cube edges are rare).
@@ -3993,11 +4001,37 @@ void SW_RasterWorldTrans(void)
 // light work, converting shaded-then-overwritten pixels into cheap rejects.
 // Depth writes are unchanged, so entity/sky gating and coplanar-tie semantics
 // stay z-domain (first painter wins an exact key tie; gates arbitrate).
+static byte sw_visible_nodes[MAX_MAP_NODES];
+
+static byte mark_visible_nodes(const sw_bsp_t *bsp, const int node_index)
+{
+	if (node_index < 0 || node_index >= bsp->num_nodes || node_index >= MAX_MAP_NODES)
+		return 0;
+	const dnode_t *node = &bsp->nodes[node_index];
+	byte vis = mark_visible_nodes(bsp, LittleLong(node->children[0])) |
+		mark_visible_nodes(bsp, LittleLong(node->children[1]));
+	if (!vis)
+	{
+		const int first = little_ushort(node->firstface);
+		const int count = little_ushort(node->numfaces);
+		for (int i = 0; i < count; ++i)
+		{
+			if (sw_visible_faces[first + i])
+			{
+				vis = 1;
+				break;
+			}
+		}
+	}
+	sw_visible_nodes[node_index] = vis;
+	return vis;
+}
+
 static void draw_world_node_ftb(const sw_bsp_t *bsp, const int node_index, const vec3_t vieworg,
 	const byte *visible_faces, const int entity_frame)
 {
-	if (node_index < 0)
-		return; // leaf: no faces of its own (node lists partition all faces)
+	if (node_index < 0 || !sw_visible_nodes[node_index])
+		return; // leaf or PVS-empty subtree
 	// Frustum pruning: the node bbox sphere bounds the whole subtree, so a
 	// fully-outside node cannot contribute a visible face. Pruning here
 	// skips the recursion, every descendant draw_face entry, and its
@@ -4087,6 +4121,12 @@ void SW_RasterWorld(const refdef_t *fd)
 			if (index >= 0 && index < bsp->num_faces)
 				sw_visible_faces[index] = 1;
 		}
+	}
+	if (bsp->submodels != NULL && bsp->num_submodels > 0)
+	{
+		const int head_node = LittleLong(bsp->submodels[0].headnode);
+		if (head_node >= 0 && head_node < bsp->num_nodes)
+			mark_visible_nodes(bsp, head_node);
 	}
 	pvs_cache_bsp = bsp;
 	pvs_cache_cluster = view_cluster;
@@ -7861,26 +7901,128 @@ void SW_RasterParticles(const refdef_t *fd)
 // original per-pixel walk (TAGXY prints, ZCOLLIDE counters, ZVIZ, ZSTRICT).
 #define SW_DL_RADIUS_MAX 64
 #define SW_DL_STRIDE (2 * SW_DL_RADIUS_MAX + 1)
-#define SW_DL_FACTOR_SIZE (2 * SW_DL_RADIUS_MAX * SW_DL_RADIUS_MAX + 1)
 #define SW_DL_D2_MAX (SW_DL_RADIUS_MAX * SW_DL_RADIUS_MAX)
-static float sw_dl_factor[SW_DL_RADIUS_MAX + 1][SW_DL_FACTOR_SIZE];
-static byte sw_dl_alpha[SW_DL_RADIUS_MAX + 1][SW_DL_D2_MAX + 1];
-static uint16_t sw_dl_alpha_tag[SW_DL_RADIUS_MAX + 1];
+static byte sw_dl_q[SW_DL_RADIUS_MAX + 1][SW_DL_D2_MAX + 1];
 static byte sw_dl_extent[SW_DL_RADIUS_MAX + 1][SW_DL_STRIDE];
 static byte sw_dl_built[SW_DL_RADIUS_MAX + 1];
 
 #define SW_DL_COLOR_SLOTS 64
 typedef struct sw_dl_color_row_s {
-	uint16_t key;
+	uint32_t key;
 	byte valid;
+	int min_q;
 	uint32_t rb[256];
 	uint32_t g[256];
 } sw_dl_color_row_t;
 static sw_dl_color_row_t sw_dl_color_rows[SW_DL_COLOR_SLOTS];
 
+typedef struct sw_dl_ctx_s {
+	uint16_t *dst;          /*  0 */
+	const uint32_t *zbr;    /*  4 */
+	const byte *q_tab;      /*  8 */
+	const uint32_t *rb_tab; /* 12 */
+	const uint32_t *g_tab;  /* 16 */
+	uint32_t key;           /* 20 */
+	int count;              /* 24 */
+	int d2;                 /* 28 */
+	int dd2;                /* 32 */
+	int min_q;              /* 36 */
+} sw_dl_ctx_t;
+
+typedef char sw_dl_ctx_size_check[sizeof(sw_dl_ctx_t) == 40 ? 1 : -1];
+sw_dl_ctx_t sw_dl_ctx;
+extern void sw_dl_row_pmmx(void);
+
+__asm__(
+	".intel_syntax noprefix\n"
+	".p2align 4\n"
+	".globl _sw_dl_row_pmmx\n"
+	"_sw_dl_row_pmmx:\n"
+	"push ebp\n"
+	"push ebx\n"
+	"push esi\n"
+	"push edi\n"
+	"sub esp, 12\n"
+	"mov edi, DWORD PTR [_sw_dl_ctx+0]\n"
+	"mov esi, DWORD PTR [_sw_dl_ctx+4]\n"
+	"mov ebp, DWORD PTR [_sw_dl_ctx+20]\n"
+	"mov ebx, DWORD PTR [_sw_dl_ctx+28]\n"
+	"mov ecx, DWORD PTR [_sw_dl_ctx+32]\n"
+	"sw_dl_loop:\n"
+	"cmp DWORD PTR [_sw_dl_ctx+24], 4\n"
+	"jl sw_dl_px1\n"
+	"cmp DWORD PTR [esi+0], ebp\n"
+	"jbe sw_dl_px1\n"
+	"cmp DWORD PTR [esi+4], ebp\n"
+	"jbe sw_dl_px1\n"
+	"cmp DWORD PTR [esi+8], ebp\n"
+	"jbe sw_dl_px1\n"
+	"cmp DWORD PTR [esi+12], ebp\n"
+	"jbe sw_dl_px1\n"
+	"lea ebx, DWORD PTR [ebx+ecx*4+12]\n"
+	"add ecx, 8\n"
+	"add edi, 8\n"
+	"add esi, 16\n"
+	"sub DWORD PTR [_sw_dl_ctx+24], 4\n"
+	"jnz sw_dl_loop\n"
+	"jmp sw_dl_done\n"
+	"sw_dl_px1:\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"ja sw_dl_skip\n"
+	"mov eax, DWORD PTR [_sw_dl_ctx+8]\n"
+	"movzx edx, BYTE PTR [eax+ebx]\n"
+	"cmp edx, DWORD PTR [_sw_dl_ctx+36]\n"
+	"jb sw_dl_skip\n"
+	"mov DWORD PTR [esp+0], ebx\n"
+	"mov DWORD PTR [esp+4], ecx\n"
+	"movzx eax, WORD PTR [edi]\n"
+	"mov DWORD PTR [esp+8], eax\n"
+	"mov ebx, eax\n"
+	"and ebx, 0xf81f\n"
+	"mov ecx, DWORD PTR [_sw_dl_ctx+12]\n"
+	"add ebx, DWORD PTR [ecx+edx*4]\n"
+	"mov ecx, ebx\n"
+	"and ecx, 0x10020\n"
+	"mov eax, ecx\n"
+	"shr eax, 5\n"
+	"sub ecx, eax\n"
+	"or ebx, ecx\n"
+	"and ebx, 0xf81f\n"
+	"mov eax, DWORD PTR [esp+8]\n"
+	"and eax, 0x07e0\n"
+	"mov ecx, DWORD PTR [_sw_dl_ctx+16]\n"
+	"add eax, DWORD PTR [ecx+edx*4]\n"
+	"mov ecx, eax\n"
+	"and ecx, 0x0800\n"
+	"mov edx, ecx\n"
+	"shr edx, 6\n"
+	"sub ecx, edx\n"
+	"or eax, ecx\n"
+	"and eax, 0x07e0\n"
+	"or eax, ebx\n"
+	"mov WORD PTR [edi], ax\n"
+	"mov ebx, DWORD PTR [esp+0]\n"
+	"mov ecx, DWORD PTR [esp+4]\n"
+	"sw_dl_skip:\n"
+	"add ebx, ecx\n"
+	"add ecx, 2\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec DWORD PTR [_sw_dl_ctx+24]\n"
+	"jnz sw_dl_loop\n"
+	"sw_dl_done:\n"
+	"add esp, 12\n"
+	"pop edi\n"
+	"pop esi\n"
+	"pop ebx\n"
+	"pop ebp\n"
+	"ret\n"
+	".att_syntax prefix\n");
+
 static void sw_dl_build(const int radius)
 {
 	sw_dl_built[radius] = 1;
+	const float inv_r = 1.0f / (float)radius;
 	for (int py = 0; py <= radius; ++py)
 	{
 		int xmax = 0;
@@ -7896,7 +8038,8 @@ static void sw_dl_build(const int radius)
 		for (int px = 0; px <= xmax; ++px)
 		{
 			const int d2 = px * px + py * py;
-			sw_dl_factor[radius][d2] = 1.0f - sqrtf((float)d2) / radius;
+			const float f = 1.0f - sqrtf((float)d2) * inv_r;
+			sw_dl_q[radius][d2] = (byte)ClampI(sw_lrint(f * 255.0f), 0, 255);
 		}
 	}
 }
@@ -7935,64 +8078,73 @@ void SW_RasterLights(const refdef_t *fd)
 			++sw_stats.dynamic_lights;
 			continue;
 		}
-		if (!sw_dl_built[radius])
-			sw_dl_build(radius);
 		const uint16_t color = SW_RGB565(light->color.r, light->color.g, light->color.b);
-		const uint32_t key = (depth > 1e30f) ? 0xFFFFFFFFu : sw_depth_key(depth);
-		const unsigned sr = (color >> 8) & 0xF8u;
-		const unsigned sg = (color >> 3) & 0xFCu;
-		const unsigned sb = (color << 3) & 0xF8u;
-		sw_dl_color_row_t *const color_row =
-			&sw_dl_color_rows[(color ^ (color >> 6)) & (SW_DL_COLOR_SLOTS - 1)];
-		if (!color_row->valid || color_row->key != color)
+		if (color == 0 || light->color.a == 0)
 		{
-			for (unsigned alpha = 0; alpha < 256; ++alpha)
+			++sw_stats.dynamic_lights;
+			continue;
+		}
+		const uint32_t ckey = ((uint32_t)color << 8) | (uint32_t)light->color.a;
+		sw_dl_color_row_t *const color_row =
+			&sw_dl_color_rows[(ckey ^ (ckey >> 6) ^ (ckey >> 12)) & (SW_DL_COLOR_SLOTS - 1)];
+		if (!color_row->valid || color_row->key != ckey)
+		{
+			const unsigned sr = (color >> 8) & 0xF8u;
+			const unsigned sg = (color >> 3) & 0xFCu;
+			const unsigned sb = (color << 3) & 0xF8u;
+			const float q_to_alpha = ((float)light->color.a * 0.35f) * (1.0f / 255.0f);
+			int min_q = 256;
+			for (int q = 0; q < 256; ++q)
 			{
+				const unsigned alpha = (unsigned)(int)((float)q * q_to_alpha);
 				const uint32_t r5 = (((sr * alpha) * 0x8081u) >> 23) >> 3;
 				const uint32_t g6 = (((sg * alpha) * 0x8081u) >> 23) >> 2;
 				const uint32_t b5 = (((sb * alpha) * 0x8081u) >> 23) >> 3;
-				color_row->rb[alpha] = (r5 << 11) | b5;
-				color_row->g[alpha] = g6 << 5;
+				const uint32_t rb = (r5 << 11) | b5;
+				const uint32_t g = g6 << 5;
+				color_row->rb[q] = rb;
+				color_row->g[q] = g;
+				if ((rb | g) != 0 && min_q == 256)
+					min_q = q;
 			}
-			color_row->key = color;
+			color_row->min_q = min_q;
+			color_row->key = ckey;
 			color_row->valid = 1;
 		}
-		const float *const factor = sw_dl_factor[radius];
-		const uint16_t alpha_tag = (uint16_t)light->color.a + 1u;
-		if (sw_dl_alpha_tag[radius] != alpha_tag)
+		const int min_q = color_row->min_q;
+		if (min_q >= 256)
 		{
-			byte *const alpha_build = sw_dl_alpha[radius];
-			const float a_scale = light->color.a * 0.35f;
-			for (int d2 = 0; d2 <= radius * radius; ++d2)
-				alpha_build[d2] = (byte)(factor[d2] * a_scale);
-			sw_dl_alpha_tag[radius] = alpha_tag;
+			++sw_stats.dynamic_lights;
+			continue;
 		}
-		const byte *const alpha_row = sw_dl_alpha[radius];
-		const uint32_t *const rb_tab = color_row->rb;
-		const uint32_t *const g_tab = color_row->g;
-		const int py0 = max(-radius, -y);
-		const int py1 = min(radius, sw_height - 1 - y);
+		if (!sw_dl_built[radius])
+			sw_dl_build(radius);
+		const int r_eff = min(radius, (int)((float)radius * (1.0f - (float)(min_q > 0 ? min_q - 1 : 0) * (1.0f / 255.0f))) + 1);
+		if (!sw_dl_built[r_eff])
+			sw_dl_build(r_eff);
+		const uint32_t key = (depth > 1e30f) ? 0xFFFFFFFFu : sw_depth_key(depth);
+		sw_dl_ctx.q_tab = sw_dl_q[radius];
+		sw_dl_ctx.rb_tab = color_row->rb;
+		sw_dl_ctx.g_tab = color_row->g;
+		sw_dl_ctx.key = key;
+		sw_dl_ctx.min_q = min_q;
+		const int py0 = max(-r_eff, -y);
+		const int py1 = min(r_eff, sw_height - 1 - y);
 		for (int py = py0; py <= py1; ++py)
 		{
 			const int dy = y + py;
-			const int xmax = sw_dl_extent[radius][SW_DL_RADIUS_MAX + py];
+			const int xmax = sw_dl_extent[r_eff][SW_DL_RADIUS_MAX + py];
 			const int px0 = max(-(int)xmax, -x);
 			const int px1 = min((int)xmax, sw_width - 1 - x);
 			if (px0 > px1)
 				continue;
-			uint16_t *const dst = sw_color + (size_t)dy * (size_t)sw_width + x;
-			const uint32_t *const zbr = sw_depth + (size_t)dy * (size_t)sw_width + x;
-			int d2 = py * py + px0 * px0;
-			int dd2 = 2 * px0 + 1;
-			for (int px = px0; px <= px1; ++px, d2 += dd2, dd2 += 2)
-			{
-				if (zbr[px] > key)
-					continue;
-				const byte alpha = alpha_row[d2];
-				if (alpha == 0)
-					continue;
-				dst[px] = sw_rgb565_add_sat(dst[px], rb_tab[alpha], g_tab[alpha]);
-			}
+			const size_t row_off = (size_t)dy * (size_t)sw_width + (size_t)(x + px0);
+			sw_dl_ctx.dst = sw_color + row_off;
+			sw_dl_ctx.zbr = sw_depth + row_off;
+			sw_dl_ctx.count = px1 - px0 + 1;
+			sw_dl_ctx.d2 = py * py + px0 * px0;
+			sw_dl_ctx.dd2 = 2 * px0 + 1;
+			sw_dl_row_pmmx();
 		}
 		++sw_stats.dynamic_lights;
 	}
