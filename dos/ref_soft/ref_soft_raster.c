@@ -5568,7 +5568,10 @@ static void draw_sprite_entity(const entity_t *entity, const sw_model_t *model)
 		};
 		const float vz = dot3(delta, view_forward);
 		if (vz < SW_NEAR_CLIP)
+		{
+			++sw_stats.sprite_entities;
 			return;
+		}
 		const float vx = dot3(delta, view_right);
 		const float vy = dot3(delta, view_up);
 		const float inv_z = 1.0f / vz;
@@ -5581,7 +5584,10 @@ static void draw_sprite_entity(const entity_t *entity, const sw_model_t *model)
 		const float miny = cy - yb * py_z;
 		const float maxy = cy - yt * py_z;
 		if (maxx < 0.0f || minx >= (float)sw_width || maxy < 0.0f || miny >= (float)sw_height)
+		{
+			++sw_stats.sprite_entities;
 			return;
+		}
 		if (maxx - minx >= 0.5f && maxy - miny >= 0.5f)
 		{
 			draw_billboard_rect(entity, frame->image, minx, maxx, miny, maxy, inv_z,
@@ -5623,7 +5629,11 @@ static void draw_dynamic_sprite(const entity_t *entity, const sw_model_t *model)
 		};
 		const float vz = dot3(delta, view_forward);
 		if (vz < SW_NEAR_CLIP)
+		{
+			++sw_stats.sprite_entities;
+			++sw_stats.dynamic_sprites;
 			return;
+		}
 		const float vx = dot3(delta, view_right);
 		const float vy = dot3(delta, view_up);
 		const float inv_z = 1.0f / vz;
@@ -5643,7 +5653,11 @@ static void draw_dynamic_sprite(const entity_t *entity, const sw_model_t *model)
 			if (py[i] > maxy) maxy = py[i];
 		}
 		if (maxx < 0.0f || minx >= (float)sw_width || maxy < 0.0f || miny >= (float)sw_height)
+		{
+			++sw_stats.sprite_entities;
+			++sw_stats.dynamic_sprites;
 			return;
+		}
 		// Check axis-aligned quad (verts pair up on minx/maxx and miny/maxy).
 		const float qw = maxx - minx;
 		const float qh = maxy - miny;
