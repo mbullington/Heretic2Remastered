@@ -3490,6 +3490,310 @@ __asm__(
 	"SW_WTRANS_PHASE_128_KERNEL _sw_world_phase_trans_m8_128_66_pmmx, _sw_trans_dst16_66, sw_wtp12866\n"
 	".att_syntax prefix\n");
 
+typedef struct sw_wtpp_ctx_s {
+	uint16_t *fb_row;      /*   0 */
+	const uint32_t *zb_row;/*   4 */
+	const byte *src8;      /*   8 */
+	int rows;              /*  12 */
+	int left_ix;           /*  16 */
+	int left_istep;        /*  20 */
+	int right_ix;          /*  24 */
+	int right_istep;       /*  28 */
+	float base_uz;         /*  32 */
+	float base_vz;         /*  36 */
+	float base_w;          /*  40 */
+	float guz_x;           /*  44 */
+	float gvz_x;           /*  48 */
+	float gw_x;            /*  52 */
+	float guz_y;           /*  56 */
+	float gvz_y;           /*  60 */
+	float gw_y;            /*  64 */
+	int ikey_dx;           /*  68 */
+	int fb_stride;         /*  72 */
+	int zb_stride;         /*  76 */
+	int width_m1;          /*  80 */
+	int row_idx;           /*  84 */
+	unsigned px_total;     /*  88 */
+	unsigned blk_total;    /*  92 */
+	int iu_dx;             /*  96: scratch per block (9.23) */
+	int it_dx;             /* 100: scratch per block (9.23) */
+} sw_wtpp_ctx_t;
+
+typedef char sw_wtpp_ctx_size_check[sizeof(sw_wtpp_ctx_t) == 104 ? 1 : -1];
+typedef char sw_wtpp_ctx_base_check[offsetof(sw_wtpp_ctx_t, base_uz) == 32 ? 1 : -1];
+typedef char sw_wtpp_ctx_iudx_check[offsetof(sw_wtpp_ctx_t, iu_dx) == 96 ? 1 : -1];
+
+static sw_wtpp_ctx_t sw_wtpp_ctx;
+extern void sw_world_phase_persp_trans_m8_128_33_pmmx(void);
+extern void sw_world_phase_persp_trans_m8_128_66_pmmx(void);
+
+__asm__(
+	".intel_syntax noprefix\n"
+	".macro SW_WTRANS_PERSP_PHASE_128_KERNEL sym, dst_sym, pfx\n"
+	".p2align 4\n"
+	".globl \\sym\n"
+	"\\sym:\n"
+	"push ebp\n"
+	"push ebx\n"
+	"push esi\n"
+	"push edi\n"
+	"sub esp, 64\n"
+	"\\pfx\\()_row:\n"
+	"mov eax, DWORD PTR [_sw_wtpp_ctx+16]\n"
+	"mov edx, DWORD PTR [_sw_wtpp_ctx+24]\n"
+	"mov ecx, eax\n"
+	"add ecx, DWORD PTR [_sw_wtpp_ctx+20]\n"
+	"mov DWORD PTR [_sw_wtpp_ctx+16], ecx\n"
+	"mov ecx, edx\n"
+	"add ecx, DWORD PTR [_sw_wtpp_ctx+28]\n"
+	"mov DWORD PTR [_sw_wtpp_ctx+24], ecx\n"
+	"cmp eax, edx\n"
+	"jle \\pfx\\()_ord\n"
+	"xchg eax, edx\n"
+	"\\pfx\\()_ord:\n"
+	"add eax, 0x7FFF\n"
+	"sar eax, 16\n"
+	"test eax, eax\n"
+	"jns \\pfx\\()_xa0\n"
+	"xor eax, eax\n"
+	"\\pfx\\()_xa0:\n"
+	"mov ecx, DWORD PTR [_sw_wtpp_ctx+80]\n"
+	"cmp eax, ecx\n"
+	"jle \\pfx\\()_xa1\n"
+	"mov eax, ecx\n"
+	"\\pfx\\()_xa1:\n"
+	"add edx, 0x7FFF\n"
+	"sar edx, 16\n"
+	"dec edx\n"
+	"test edx, edx\n"
+	"jns \\pfx\\()_xb0\n"
+	"xor edx, edx\n"
+	"\\pfx\\()_xb0:\n"
+	"cmp edx, ecx\n"
+	"jle \\pfx\\()_xb1\n"
+	"mov edx, ecx\n"
+	"\\pfx\\()_xb1:\n"
+	"sub edx, eax\n"
+	"jl \\pfx\\()_next\n"
+	"inc edx\n"
+	"mov DWORD PTR [esp+0], eax\n"           /* x_cur */
+	"mov DWORD PTR [esp+8], edx\n"           /* remaining */
+	"add DWORD PTR [_sw_wtpp_ctx+88], edx\n" /* px_total += span_len */
+	"fild DWORD PTR [_sw_wtpp_ctx+84]\n"     /* fr = row_idx */
+	"fld st(0)\n"
+	"fmul DWORD PTR [_sw_wtpp_ctx+64]\n"
+	"fadd DWORD PTR [_sw_wtpp_ctx+40]\n"
+	"fstp DWORD PTR [esp+52]\n"              /* row_w */
+	"fld st(0)\n"
+	"fmul DWORD PTR [_sw_wtpp_ctx+56]\n"
+	"fadd DWORD PTR [_sw_wtpp_ctx+32]\n"
+	"fstp DWORD PTR [esp+44]\n"              /* row_uz */
+	"fmul DWORD PTR [_sw_wtpp_ctx+60]\n"
+	"fadd DWORD PTR [_sw_wtpp_ctx+36]\n"
+	"fstp DWORD PTR [esp+48]\n"              /* row_vz */
+	"\\pfx\\()_blk:\n"
+	"mov eax, DWORD PTR [esp+8]\n"
+	"cmp eax, 128\n"
+	"jle \\pfx\\()_blk_ok\n"
+	"mov eax, 128\n"
+	"\\pfx\\()_blk_ok:\n"
+	"mov DWORD PTR [esp+4], eax\n"           /* blk_rem */
+	"mov DWORD PTR [esp+56], eax\n"          /* blk_save */
+	"add eax, DWORD PTR [esp+0]\n"
+	"mov DWORD PTR [esp+60], eax\n"          /* x1_int */
+	"fild DWORD PTR [esp+0]\n"
+	"fmul DWORD PTR [_sw_wtpp_ctx+52]\n"
+	"fadd DWORD PTR [esp+52]\n"
+	"fst DWORD PTR [esp+16]\n"               /* w0 */
+	"fild DWORD PTR [esp+60]\n"
+	"fmul DWORD PTR [_sw_wtpp_ctx+52]\n"
+	"fadd DWORD PTR [esp+52]\n"
+	"fst DWORD PTR [esp+20]\n"               /* w1 */
+	"fmul st(0), st(1)\n"
+	"fstp DWORD PTR [esp+24]\n"              /* w0 * w1 */
+	"mov eax, DWORD PTR [esp+16]\n"
+	"sub eax, 0x2B8CBCCC\n"
+	"cmp eax, 0x13F33CA6\n"
+	"ja \\pfx\\()_w_spec\n"
+	"mov eax, DWORD PTR [esp+20]\n"
+	"sub eax, 0x2B8CBCCC\n"
+	"cmp eax, 0x13F33CA6\n"
+	"ja \\pfx\\()_w_spec\n"
+	"fld1\n"
+	"fdiv DWORD PTR [esp+24]\n"
+	"inc DWORD PTR [_sw_wtpp_ctx+92]\n"
+	"mov eax, DWORD PTR [esp+0]\n"
+	"mov edi, DWORD PTR [_sw_wtpp_ctx+0]\n"
+	"lea edi, [edi+eax*2]\n"
+	"mov esi, DWORD PTR [_sw_wtpp_ctx+4]\n"
+	"lea esi, [esi+eax*4]\n"
+	"mov eax, DWORD PTR [esp+56]\n"
+	"sub DWORD PTR [esp+8], eax\n"
+	"mov ebx, DWORD PTR [_sw_inv_rcp30+eax*4]\n"
+	"fld st(1)\n"
+	"fmul DWORD PTR [_sw_depth_scale_f]\n"
+	"fistp DWORD PTR [esp+40]\n"             /* ikey */
+	"fxch st(1)\n"
+	"fmul st(0), st(1)\n"                    /* iz1 */
+	"fxch st(1)\n"
+	"fmul DWORD PTR [esp+20]\n"              /* iz0 */
+	"\\pfx\\()_have_iz:\n"
+	"fild DWORD PTR [esp+0]\n"
+	"fld st(0)\n"
+	"fmul DWORD PTR [_sw_wtpp_ctx+44]\n"
+	"fadd DWORD PTR [esp+44]\n"
+	"fmul st(0), st(2)\n"
+	"fistp DWORD PTR [esp+24]\n"             /* iu0 */
+	"fmul DWORD PTR [_sw_wtpp_ctx+48]\n"
+	"fadd DWORD PTR [esp+48]\n"
+	"fmulp st(1), st(0)\n"
+	"fistp DWORD PTR [esp+28]\n"             /* it0 */
+	"fild DWORD PTR [esp+60]\n"
+	"fld st(0)\n"
+	"fmul DWORD PTR [_sw_wtpp_ctx+44]\n"
+	"fadd DWORD PTR [esp+44]\n"
+	"fmul st(0), st(2)\n"
+	"fistp DWORD PTR [esp+32]\n"             /* iu1 */
+	"fmul DWORD PTR [_sw_wtpp_ctx+48]\n"
+	"fadd DWORD PTR [esp+48]\n"
+	"fmulp st(1), st(0)\n"
+	"fistp DWORD PTR [esp+36]\n"             /* it1 */
+	"mov eax, DWORD PTR [esp+32]\n"
+	"sub eax, DWORD PTR [esp+24]\n"
+	"imul ebx\n"
+	"shld edx, eax, 2\n"
+	"shl edx, 9\n"
+	"mov DWORD PTR [_sw_wtpp_ctx+96], edx\n" /* iu_dx (9.23) */
+	"mov eax, DWORD PTR [esp+36]\n"
+	"sub eax, DWORD PTR [esp+28]\n"
+	"imul ebx\n"
+	"shld edx, eax, 2\n"
+	"shl edx, 9\n"
+	"mov DWORD PTR [_sw_wtpp_ctx+100], edx\n"/* it_dx (9.23) */
+	"mov ebx, DWORD PTR [esp+24]\n"
+	"shl ebx, 9\n"                           /* ebx = iu (9.23) */
+	"mov ecx, DWORD PTR [esp+28]\n"
+	"shl ecx, 9\n"                           /* ecx = it (9.23) */
+	"mov ebp, DWORD PTR [esp+40]\n"          /* ebp = ikey */
+	"\\pfx\\()_px4_chk:\n"
+	"cmp DWORD PTR [esp+4], 4\n"
+	"jl \\pfx\\()_tail_chk\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"ja \\pfx\\()_rej_enter\n"
+	"mov edx, DWORD PTR [_sw_wtpp_ctx+68]\n"
+	"lea eax, [ebp+edx]\n"
+	"cmp DWORD PTR [esi+4], eax\n"
+	"ja \\pfx\\()_px1\n"
+	"add eax, edx\n"
+	"cmp DWORD PTR [esi+8], eax\n"
+	"ja \\pfx\\()_px1\n"
+	"add eax, edx\n"
+	"cmp DWORD PTR [esi+12], eax\n"
+	"ja \\pfx\\()_px1\n"
+	"add eax, edx\n"
+	"mov ebp, eax\n"
+	"SW_WTRANS_M8_128_PX128_STEP \\dst_sym, 0, _sw_wtpp_ctx, 96, 100\n"
+	"SW_WTRANS_M8_128_PX128_STEP \\dst_sym, 2, _sw_wtpp_ctx, 96, 100\n"
+	"SW_WTRANS_M8_128_PX128_STEP \\dst_sym, 4, _sw_wtpp_ctx, 96, 100\n"
+	"SW_WTRANS_M8_128_PX128_STEP \\dst_sym, 6, _sw_wtpp_ctx, 96, 100\n"
+	"add edi, 8\n"
+	"add esi, 16\n"
+	"sub DWORD PTR [esp+4], 4\n"
+	"jnz \\pfx\\()_px4_chk\n"
+	"jmp \\pfx\\()_blk_done\n"
+	"\\pfx\\()_tail_chk:\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"ja \\pfx\\()_rej_enter\n"
+	"\\pfx\\()_px1:\n"
+	"SW_WTRANS_M8_128_PX128_STEP \\dst_sym, 0, _sw_wtpp_ctx, 96, 100\n"
+	"add ebp, DWORD PTR [_sw_wtpp_ctx+68]\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec DWORD PTR [esp+4]\n"
+	"jz \\pfx\\()_blk_done\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"jbe \\pfx\\()_px1\n"
+	"\\pfx\\()_rej_enter:\n"
+	"mov eax, DWORD PTR [_sw_wtpp_ctx+68]\n"
+	"mov edx, DWORD PTR [esp+4]\n"
+	"push edx\n"
+	"\\pfx\\()_rej_loop:\n"
+	"add ebp, eax\n"
+	"add esi, 4\n"
+	"dec edx\n"
+	"jz \\pfx\\()_rej_done\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"ja \\pfx\\()_rej_loop\n"
+	"pop eax\n"
+	"sub eax, edx\n"
+	"mov DWORD PTR [esp+4], edx\n"
+	"lea edi, [edi+eax*2]\n"
+	"mov edx, eax\n"
+	"imul edx, DWORD PTR [_sw_wtpp_ctx+96]\n"
+	"add ebx, edx\n"
+	"imul eax, DWORD PTR [_sw_wtpp_ctx+100]\n"
+	"add ecx, eax\n"
+	"jmp \\pfx\\()_px4_chk\n"
+	"\\pfx\\()_rej_done:\n"
+	"add esp, 4\n"
+	"\\pfx\\()_blk_done:\n"
+	"cmp DWORD PTR [esp+8], 0\n"
+	"jz \\pfx\\()_next\n"
+	"mov eax, DWORD PTR [esp+56]\n"
+	"add DWORD PTR [esp+0], eax\n"
+	"jmp \\pfx\\()_blk\n"
+	"\\pfx\\()_w_spec:\n"
+	"fstp st(0)\n"
+	"mov eax, DWORD PTR [esp+16]\n"
+	"test eax, eax\n"
+	"jle \\pfx\\()_next\n"
+	"mov edx, DWORD PTR [esp+20]\n"
+	"cmp edx, 0x1E3CE508\n"
+	"jge \\pfx\\()_ws_w1ok\n"
+	"mov DWORD PTR [esp+20], 0x1E3CE508\n"
+	"\\pfx\\()_ws_w1ok:\n"
+	"cmp eax, 0x3F800000\n"
+	"jae \\pfx\\()_ws_kmax\n"
+	"fld DWORD PTR [esp+16]\n"
+	"fmul DWORD PTR [_sw_depth_scale_f]\n"
+	"fistp DWORD PTR [esp+40]\n"
+	"jmp \\pfx\\()_ws_iz\n"
+	"\\pfx\\()_ws_kmax:\n"
+	"mov DWORD PTR [esp+40], 2147480000\n"
+	"\\pfx\\()_ws_iz:\n"
+	"fld1\n"
+	"fdiv DWORD PTR [esp+20]\n"
+	"fld1\n"
+	"fdiv DWORD PTR [esp+16]\n"
+	"inc DWORD PTR [_sw_wtpp_ctx+92]\n"
+	"mov eax, DWORD PTR [esp+0]\n"
+	"mov edi, DWORD PTR [_sw_wtpp_ctx+0]\n"
+	"lea edi, [edi+eax*2]\n"
+	"mov esi, DWORD PTR [_sw_wtpp_ctx+4]\n"
+	"lea esi, [esi+eax*4]\n"
+	"mov eax, DWORD PTR [esp+56]\n"
+	"sub DWORD PTR [esp+8], eax\n"
+	"mov ebx, DWORD PTR [_sw_inv_rcp30+eax*4]\n"
+	"jmp \\pfx\\()_have_iz\n"
+	"\\pfx\\()_next:\n"
+	"mov eax, DWORD PTR [_sw_wtpp_ctx+72]\n"
+	"add DWORD PTR [_sw_wtpp_ctx+0], eax\n"
+	"mov eax, DWORD PTR [_sw_wtpp_ctx+76]\n"
+	"add DWORD PTR [_sw_wtpp_ctx+4], eax\n"
+	"inc DWORD PTR [_sw_wtpp_ctx+84]\n"
+	"dec DWORD PTR [_sw_wtpp_ctx+12]\n"
+	"jnz \\pfx\\()_row\n"
+	"add esp, 64\n"
+	"pop edi\n"
+	"pop esi\n"
+	"pop ebx\n"
+	"pop ebp\n"
+	"ret\n"
+	".endm\n"
+	"SW_WTRANS_PERSP_PHASE_128_KERNEL _sw_world_phase_persp_trans_m8_128_33_pmmx, _sw_trans_dst16_33, sw_wtpp12833\n"
+	"SW_WTRANS_PERSP_PHASE_128_KERNEL _sw_world_phase_persp_trans_m8_128_66_pmmx, _sw_trans_dst16_66, sw_wtpp12866\n"
+	".att_syntax prefix\n");
+
 static __attribute__((noinline)) void draw_face_spans_trans_fb(const screen_vertex_t *verts, const int n,
 	const screen_vertex_t *v0, const sw_image_t *image, const float alpha,
 	const float gradient_uz_x, const float gradient_uz_y,
@@ -3561,6 +3865,25 @@ static __attribute__((noinline)) void draw_face_spans_trans_fb(const screen_vert
 	const float s_gvz_x = gradient_vz_x * 65536.0f;
 	const float s_gvz_y = gradient_vz_y * 65536.0f;
 	const qboolean flat_z_face = fabsf(gradient_w_x) < 1e-7f;
+	if (use_m8_128)
+	{
+		const float x_org = 0.5f - v0->x;
+		const float y_org = (float)scan_first + 0.5f - v0->y;
+		sw_wtpp_ctx.src8 = image->src8;
+		sw_wtpp_ctx.base_uz = s_v0_uz + s_guz_x * x_org + s_guz_y * y_org;
+		sw_wtpp_ctx.base_vz = s_v0_vz + s_gvz_x * x_org + s_gvz_y * y_org;
+		sw_wtpp_ctx.base_w = v0->inverse_z + gradient_w_x * x_org + gradient_w_y * y_org;
+		sw_wtpp_ctx.guz_x = s_guz_x;
+		sw_wtpp_ctx.gvz_x = s_gvz_x;
+		sw_wtpp_ctx.gw_x = gradient_w_x;
+		sw_wtpp_ctx.guz_y = s_guz_y;
+		sw_wtpp_ctx.gvz_y = s_gvz_y;
+		sw_wtpp_ctx.gw_y = gradient_w_y;
+		sw_wtpp_ctx.ikey_dx = face_ikey_step;
+		sw_wtpp_ctx.fb_stride = sw_width * 2;
+		sw_wtpp_ctx.zb_stride = sw_width * 4;
+		sw_wtpp_ctx.width_m1 = sw_width - 1;
+	}
 
 	int left_prev = top, left_cur = top;
 	int right_prev = top, right_cur = top;
@@ -3670,6 +3993,56 @@ static __attribute__((noinline)) void draw_face_spans_trans_fb(const screen_vert
 				y = phase_last + 1;
 				goto trans_phase_advance;
 			}
+			// Perspective water phase: run entire phase in one asm call with
+			// Montgomery 1/(w0*w1) batch inversion and 4x-unrolled Z-first blend.
+			sw_wtpp_ctx.fb_row = sw_color + (size_t)y * (size_t)sw_width;
+			sw_wtpp_ctx.zb_row = sw_depth + (size_t)y * (size_t)sw_width;
+			sw_wtpp_ctx.rows = rows;
+			sw_wtpp_ctx.left_ix = left_ix;
+			sw_wtpp_ctx.left_istep = left_istep;
+			sw_wtpp_ctx.right_ix = right_ix;
+			sw_wtpp_ctx.right_istep = right_istep;
+			sw_wtpp_ctx.row_idx = y - scan_first;
+			sw_wtpp_ctx.px_total = 0;
+			sw_wtpp_ctx.blk_total = 0;
+			if (is_33)
+				sw_world_phase_persp_trans_m8_128_33_pmmx();
+			else
+				sw_world_phase_persp_trans_m8_128_66_pmmx();
+			left_ix = sw_wtpp_ctx.left_ix;
+			right_ix = sw_wtpp_ctx.right_ix;
+			sw_stats.bench_world_spans += (unsigned)rows;
+			sw_stats.bench_world_blocks += sw_wtpp_ctx.blk_total;
+			sw_stats.bench_pixels_world += sw_wtpp_ctx.px_total;
+			sw_stats.bench_walked_world += sw_wtpp_ctx.px_total;
+			y = phase_last + 1;
+			goto trans_phase_advance;
+		}
+		else if (edges_fixed && use_m8_128)
+		{
+			const int rows = phase_last - y + 1;
+			sw_wtpp_ctx.fb_row = sw_color + (size_t)y * (size_t)sw_width;
+			sw_wtpp_ctx.zb_row = sw_depth + (size_t)y * (size_t)sw_width;
+			sw_wtpp_ctx.rows = rows;
+			sw_wtpp_ctx.left_ix = left_ix;
+			sw_wtpp_ctx.left_istep = left_istep;
+			sw_wtpp_ctx.right_ix = right_ix;
+			sw_wtpp_ctx.right_istep = right_istep;
+			sw_wtpp_ctx.row_idx = y - scan_first;
+			sw_wtpp_ctx.px_total = 0;
+			sw_wtpp_ctx.blk_total = 0;
+			if (is_33)
+				sw_world_phase_persp_trans_m8_128_33_pmmx();
+			else
+				sw_world_phase_persp_trans_m8_128_66_pmmx();
+			left_ix = sw_wtpp_ctx.left_ix;
+			right_ix = sw_wtpp_ctx.right_ix;
+			sw_stats.bench_world_spans += (unsigned)rows;
+			sw_stats.bench_world_blocks += sw_wtpp_ctx.blk_total;
+			sw_stats.bench_pixels_world += sw_wtpp_ctx.px_total;
+			sw_stats.bench_walked_world += sw_wtpp_ctx.px_total;
+			y = phase_last + 1;
+			goto trans_phase_advance;
 		}
 		for (; y <= phase_last; ++y)
 		{
@@ -5204,43 +5577,99 @@ static void draw_face(const sw_bsp_t *bsp, const int face_index, const vec3_t or
 	}
 	else // E58: baked render packet available
 	{
-		for (int i = 0; i < edge_count; ++i)
+		const float vox = sw_refdef.vieworg[0] - origin[0];
+		const float voy = sw_refdef.vieworg[1] - origin[1];
+		const float voz = sw_refdef.vieworg[2] - origin[2];
+		const float frx = view_right[0], fry = view_right[1], frz = view_right[2];
+		const float fux = view_up[0], fuy = view_up[1], fuz = view_up[2];
+		const float ffx = view_forward[0], ffy = view_forward[1], ffz = view_forward[2];
+		const float wscale = (float)image->width * (1.0f / 64.0f);
+		const float hscale = (float)image->height * (1.0f / 64.0f);
+		const float cur_time = sw_refdef.time;
+		const qboolean is_undulate = (flags & SURF_UNDULATE) != 0;
+		const qboolean is_warp = (flags & SURF_WARP) != 0;
+		const qboolean has_quake = quake_amount != 0.0f;
+		int inside_count = 0;
+		const float *pv = packet->verts;
+		for (int i = 0; i < edge_count; ++i, pv += 5)
 		{
-			const float *pv = &packet->verts[i * 5];
-			vec3_t point;
-			for (int axis = 0; axis < 3; ++axis)
-			{
-				point[axis] = pv[axis] + origin[axis];
-				if (!isfinite(point[axis]))
-					return;
-			}
+			const float px = pv[0];
+			const float py = pv[1];
+			float pz = pv[2];
 			const float base_s = pv[3];
 			const float base_t = pv[4];
-			if (flags & SURF_UNDULATE)
-				point[2] += turbsin[TURBSIN_V0(pv[0], pv[1], sw_refdef.time)] * 0.25f +
-				turbsin[TURBSIN_V1(pv[0], pv[1], sw_refdef.time)] * 0.125f;
-			if (quake_amount != 0.0f)
-				point[2] += turbsin[TURBSIN_V0(pv[0], pv[1], sw_refdef.time)] * quake_amount * 0.5f +
-				turbsin[TURBSIN_V1(pv[0], pv[1], sw_refdef.time)] * quake_amount * 0.25f;
+			if (is_undulate)
+				pz += turbsin[TURBSIN_V0(px, py, cur_time)] * 0.25f +
+					turbsin[TURBSIN_V1(px, py, cur_time)] * 0.125f;
+			if (has_quake)
+				pz += turbsin[TURBSIN_V0(px, py, cur_time)] * quake_amount * 0.5f +
+					turbsin[TURBSIN_V1(px, py, cur_time)] * quake_amount * 0.25f;
 			float s = base_s + flowing_scroll;
 			float t = base_t;
-			if (flags & SURF_WARP)
+			if (is_warp)
 			{
-				s = (base_s + turbsin[(int)((base_t * 0.125f + sw_refdef.time) * TURBSCALE) & 255] +
-					flowing_scroll) * image->width / 64.0f;
-				t = (base_t + turbsin[(int)((base_s * 0.125f + sw_refdef.time) * TURBSCALE) & 255]) *
-					image->height / 64.0f;
+				s = (s + turbsin[(int)((base_t * 0.125f + cur_time) * TURBSCALE) & 255]) * wscale;
+				t = (base_t + turbsin[(int)((base_s * 0.125f + cur_time) * TURBSCALE) & 255]) * hscale;
 			}
-			view_vertices[i] = world_to_view(point, s, t);
+			const float dx = px - vox;
+			const float dy = py - voy;
+			const float dz = pz - voz;
+			const float vz = dx * ffx + dy * ffy + dz * ffz;
+			view_vertices[i].x = dx * frx + dy * fry + dz * frz;
+			view_vertices[i].y = dx * fux + dy * fuy + dz * fuz;
+			view_vertices[i].z = vz;
+			view_vertices[i].s = s;
+			view_vertices[i].t = t;
 			view_vertices[i].light_s = base_s;
 			view_vertices[i].light_t = base_t;
+			if (vz >= SW_NEAR_CLIP)
+				++inside_count;
 		}
+		if (inside_count == 0)
+			return;
 		minimum_s = packet->light_min_s;
 		minimum_t = packet->light_min_t;
 		light_width = packet->light_width;
 		light_height = packet->light_height;
+		if (inside_count == edge_count && edge_count <= 8)
+		{
+			// Montgomery batch inversion: invert all edge_count vertex depths with 1 fdiv!
+			float zprod[SW_MAX_FACE_VERTS];
+			zprod[0] = view_vertices[0].z;
+			for (int i = 1; i < edge_count; ++i)
+				zprod[i] = zprod[i - 1] * view_vertices[i].z;
+			float inv_acc = 1.0f / zprod[edge_count - 1];
+			const float cx = sw_refdef.x + sw_refdef.width * 0.5f;
+			const float cy = sw_refdef.y + sw_refdef.height * 0.5f;
+			const float fw = (float)sw_width;
+			const float fh = (float)sw_height;
+			byte oc_all = 0xFF;
+			for (int i = edge_count - 1; i >= 0; --i)
+			{
+				const float iz = (i > 0) ? (zprod[i - 1] * inv_acc) : inv_acc;
+				inv_acc *= view_vertices[i].z;
+				const float sx = cx + view_vertices[i].x * projection_x * iz;
+				const float sy = cy - view_vertices[i].y * projection_y * iz;
+				projected[i].x = sx;
+				projected[i].y = sy;
+				projected[i].inverse_z = iz;
+				projected[i].s_over_z = view_vertices[i].s * iz;
+				projected[i].t_over_z = view_vertices[i].t * iz;
+				projected[i].light_s_over_z = view_vertices[i].light_s * iz;
+				projected[i].light_t_over_z = view_vertices[i].light_t * iz;
+				byte oc = 0;
+				if (sx < 0.0f) oc |= 1;
+				else if (sx >= fw) oc |= 2;
+				if (sy < 0.0f) oc |= 4;
+				else if (sy >= fh) oc |= 8;
+				oc_all &= oc;
+			}
+			if (oc_all != 0)
+				return;
+			clipped_count = edge_count;
+		}
 	}
-	if (!static_world_fast)
+	if (!static_world_fast && clipped_count == 0)
 	{
 		sw_vertex_t clipped[SW_MAX_FACE_VERTS + 2];
 		clipped_count = clip_near(view_vertices, edge_count, clipped);
