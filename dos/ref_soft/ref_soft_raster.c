@@ -2376,9 +2376,7 @@ __asm__(
 	"fild DWORD PTR [esp+60]\n"
 	"fmul DWORD PTR [_sw_wsp_ctx+52]\n"
 	"fadd DWORD PTR [esp+52]\n"
-	"fst DWORD PTR [esp+20]\n"
-	"fmul st(0), st(1)\n"
-	"fstp DWORD PTR [esp+24]\n"
+	"fstp DWORD PTR [esp+20]\n"
 	"mov eax, DWORD PTR [esp+16]\n"
 	"sub eax, 0x2B8CBCCC\n"
 	"cmp eax, 0x13F33CA6\n"
@@ -2387,8 +2385,12 @@ __asm__(
 	"sub eax, 0x2B8CBCCC\n"
 	"cmp eax, 0x13F33CA6\n"
 	"ja sw_wsp_w_special\n"
+	"fmul DWORD PTR [_sw_depth_scale_f]\n"
+	"fistp DWORD PTR [esp+40]\n"
 	"fld1\n"
-	"fdiv DWORD PTR [esp+24]\n"
+	"fdiv DWORD PTR [esp+20]\n"
+	"fld1\n"
+	"fdiv DWORD PTR [esp+16]\n"
 	"inc DWORD PTR [_sw_wsp_ctx+104]\n"
 	"mov eax, DWORD PTR [esp+0]\n"
 	"mov edi, DWORD PTR [_sw_wsp_ctx+0]\n"
@@ -2398,13 +2400,6 @@ __asm__(
 	"mov eax, DWORD PTR [esp+56]\n"
 	"sub DWORD PTR [esp+8], eax\n"
 	"mov ebx, DWORD PTR [_sw_inv_rcp30+eax*4]\n"
-	"fld st(1)\n"
-	"fmul DWORD PTR [_sw_depth_scale_f]\n"
-	"fistp DWORD PTR [esp+40]\n"
-	"fxch st(1)\n"
-	"fmul st(0), st(1)\n"
-	"fxch st(1)\n"
-	"fmul DWORD PTR [esp+20]\n"
 	"sw_wsp_have_iz:\n"
 	"fild DWORD PTR [esp+0]\n"
 	"fld st(0)\n"
@@ -3743,9 +3738,7 @@ __asm__(
 	"fild DWORD PTR [esp+60]\n"
 	"fmul DWORD PTR [_sw_wtpp_ctx+52]\n"
 	"fadd DWORD PTR [esp+52]\n"
-	"fst DWORD PTR [esp+20]\n"               /* w1 */
-	"fmul st(0), st(1)\n"
-	"fstp DWORD PTR [esp+24]\n"              /* w0 * w1 */
+	"fstp DWORD PTR [esp+20]\n"              /* w1 (popped; st(0)=w0) */
 	"mov eax, DWORD PTR [esp+16]\n"
 	"sub eax, 0x2B8CBCCC\n"
 	"cmp eax, 0x13F33CA6\n"
@@ -3754,8 +3747,12 @@ __asm__(
 	"sub eax, 0x2B8CBCCC\n"
 	"cmp eax, 0x13F33CA6\n"
 	"ja \\pfx\\()_w_spec\n"
+	"fmul DWORD PTR [_sw_depth_scale_f]\n"
+	"fistp DWORD PTR [esp+40]\n"             /* ikey */
 	"fld1\n"
-	"fdiv DWORD PTR [esp+24]\n"
+	"fdiv DWORD PTR [esp+20]\n"              /* iz1 */
+	"fld1\n"
+	"fdiv DWORD PTR [esp+16]\n"              /* iz0 */
 	"inc DWORD PTR [_sw_wtpp_ctx+92]\n"
 	"mov eax, DWORD PTR [esp+0]\n"
 	"mov edi, DWORD PTR [_sw_wtpp_ctx+0]\n"
@@ -3765,13 +3762,6 @@ __asm__(
 	"mov eax, DWORD PTR [esp+56]\n"
 	"sub DWORD PTR [esp+8], eax\n"
 	"mov ebx, DWORD PTR [_sw_inv_rcp30+eax*4]\n"
-	"fld st(1)\n"
-	"fmul DWORD PTR [_sw_depth_scale_f]\n"
-	"fistp DWORD PTR [esp+40]\n"             /* ikey */
-	"fxch st(1)\n"
-	"fmul st(0), st(1)\n"                    /* iz1 */
-	"fxch st(1)\n"
-	"fmul DWORD PTR [esp+20]\n"              /* iz0 */
 	"\\pfx\\()_have_iz:\n"
 	"fild DWORD PTR [esp+0]\n"
 	"fld st(0)\n"
@@ -5511,8 +5501,6 @@ static void draw_face(const sw_bsp_t *bsp, const int face_index, const vec3_t or
 			const float *pv = packet->verts;
 			int inside_count = 0;
 			byte oc_all = 0xFF;
-			sw_bsp_vcache_t *miss_vc[SW_MAX_FACE_VERTS];
-			int miss_count = 0;
 			for (int i = 0; i < edge_count; ++i, pv += 5)
 			{
 				const int vi = vidx[i];
@@ -5536,64 +5524,24 @@ static void draw_face(const sw_bsp_t *bsp, const int face_index, const vec3_t or
 					}
 					else
 					{
-						miss_vc[miss_count++] = vc;
-						continue;
+						const float iz = 1.0f / vz;
+						const float sx = cx + vx * projection_x * iz;
+						const float sy = cy - vy * projection_y * iz;
+						vc->inv_z = iz;
+						vc->sx = sx;
+						vc->sy = sy;
+						byte oc = 0;
+						if (sx < 0.0f) oc |= 1;
+						else if (sx >= fw) oc |= 2;
+						if (sy < 0.0f) oc |= 4;
+						else if (sy >= fh) oc |= 8;
+						vc->outcode = oc;
 					}
 				}
 				const byte oc = vc->outcode;
 				oc_all &= oc;
 				if ((oc & 16) == 0)
 					++inside_count;
-			}
-			if (miss_count > 0)
-			{
-				if (miss_count >= 2 && miss_count <= 8)
-				{
-					float zp[8];
-					zp[0] = miss_vc[0]->vz;
-					for (int m = 1; m < miss_count; ++m)
-						zp[m] = zp[m - 1] * miss_vc[m]->vz;
-					float inv_acc = 1.0f / zp[miss_count - 1];
-					for (int m = miss_count - 1; m >= 0; --m)
-					{
-						sw_bsp_vcache_t *vc = miss_vc[m];
-						const float iz = (m > 0) ? (zp[m - 1] * inv_acc) : inv_acc;
-						inv_acc *= vc->vz;
-						const float sx = cx + vc->vx * projection_x * iz;
-						const float sy = cy - vc->vy * projection_y * iz;
-						vc->inv_z = iz;
-						vc->sx = sx;
-						vc->sy = sy;
-						byte oc = 0;
-						if (sx < 0.0f) oc |= 1;
-						else if (sx >= fw) oc |= 2;
-						if (sy < 0.0f) oc |= 4;
-						else if (sy >= fh) oc |= 8;
-						vc->outcode = oc;
-						oc_all &= oc;
-					}
-				}
-				else
-				{
-					for (int m = 0; m < miss_count; ++m)
-					{
-						sw_bsp_vcache_t *vc = miss_vc[m];
-						const float iz = 1.0f / vc->vz;
-						const float sx = cx + vc->vx * projection_x * iz;
-						const float sy = cy - vc->vy * projection_y * iz;
-						vc->inv_z = iz;
-						vc->sx = sx;
-						vc->sy = sy;
-						byte oc = 0;
-						if (sx < 0.0f) oc |= 1;
-						else if (sx >= fw) oc |= 2;
-						if (sy < 0.0f) oc |= 4;
-						else if (sy >= fh) oc |= 8;
-						vc->outcode = oc;
-						oc_all &= oc;
-					}
-				}
-				inside_count += miss_count;
 			}
 			if (inside_count == 0 || (oc_all & 15) != 0)
 				return;
@@ -5808,23 +5756,16 @@ static void draw_face(const sw_bsp_t *bsp, const int face_index, const vec3_t or
 		minimum_t = packet->light_min_t;
 		light_width = packet->light_width;
 		light_height = packet->light_height;
-		if (inside_count == edge_count && edge_count <= 8)
+		if (inside_count == edge_count)
 		{
-			// Montgomery batch inversion: invert all edge_count vertex depths with 1 fdiv!
-			float zprod[SW_MAX_FACE_VERTS];
-			zprod[0] = view_vertices[0].z;
-			for (int i = 1; i < edge_count; ++i)
-				zprod[i] = zprod[i - 1] * view_vertices[i].z;
-			float inv_acc = 1.0f / zprod[edge_count - 1];
 			const float cx = sw_refdef.x + sw_refdef.width * 0.5f;
 			const float cy = sw_refdef.y + sw_refdef.height * 0.5f;
 			const float fw = (float)sw_width;
 			const float fh = (float)sw_height;
 			byte oc_all = 0xFF;
-			for (int i = edge_count - 1; i >= 0; --i)
+			for (int i = 0; i < edge_count; ++i)
 			{
-				const float iz = (i > 0) ? (zprod[i - 1] * inv_acc) : inv_acc;
-				inv_acc *= view_vertices[i].z;
+				const float iz = 1.0f / view_vertices[i].z;
 				const float sx = cx + view_vertices[i].x * projection_x * iz;
 				const float sy = cy - view_vertices[i].y * projection_y * iz;
 				projected[i].x = sx;
@@ -8214,8 +8155,7 @@ static void draw_line_sprite(const entity_t *entity, const sw_model_t *model)
 	if (zs >= SW_NEAR_CLIP && ze >= SW_NEAR_CLIP)
 	{
 		const float half_w = max(fabsf(entity->scale), fabsf(entity->scale2)) * 0.5f;
-		const float inv_zprod = 1.0f / (zs * ze);
-		const float inv_zs = ze * inv_zprod, inv_ze = zs * inv_zprod;
+		const float inv_zs = 1.0f / zs, inv_ze = 1.0f / ze;
 		const float pad_x = half_w * projection_x * max(inv_zs, inv_ze) + 2.0f;
 		const float pad_y = half_w * projection_y * max(inv_zs, inv_ze) + 2.0f;
 		const float cx = sw_refdef.x + sw_refdef.width * 0.5f;
@@ -9532,21 +9472,13 @@ static flex_mask_shape_t sw_flex_mask_cache[SW_FLEX_MASK_CACHE_SIZE];
 static int sw_flex_mask_stride;
 static float sw_flex_vcolor[SW_MAX_FLEX_VERTS][3];
 
-static const flex_mask_shape_t *flex_mask_shape(const flex_mask_vertex_t vertices[3],
-	const int origin_x, const int origin_y, const int width, const int height)
+static const flex_mask_shape_t *flex_mask_shape(const int lx0, const int ly0,
+	const int lx1, const int ly1, const int lx2, const int ly2,
+	const int width, const int height)
 {
-	if (sw_flex_mask_stride != sw_width)
-	{
-		memset(sw_flex_mask_cache, 0, sizeof(sw_flex_mask_cache));
-		sw_flex_mask_stride = sw_width;
-	}
-	const int lx0 = vertices[0].x - origin_x, ly0 = vertices[0].y - origin_y;
-	const int lx1 = vertices[1].x - origin_x, ly1 = vertices[1].y - origin_y;
-	const int lx2 = vertices[2].x - origin_x, ly2 = vertices[2].y - origin_y;
-	const unsigned p0 = (unsigned)(ly0 * (SW_FLEX_MASK_MAX + 1) + lx0);
-	const unsigned p1 = (unsigned)(ly1 * (SW_FLEX_MASK_MAX + 1) + lx1);
-	const unsigned p2 = (unsigned)(ly2 * (SW_FLEX_MASK_MAX + 1) + lx2);
-	const unsigned key = (p0 * 100u + p1) * 100u + p2;
+	const unsigned key = (((unsigned)((ly0 << 4) | lx0)) << 16) |
+		(((unsigned)((ly1 << 4) | lx1)) << 8) |
+		(unsigned)((ly2 << 4) | lx2);
 	flex_mask_shape_t *shape = &sw_flex_mask_cache[(key * 2654435761u) >> (32 - SW_FLEX_MASK_CACHE_BITS)];
 	if (shape->key_plus_one == key + 1u)
 		return shape;
@@ -9600,42 +9532,24 @@ static unsigned sw_flex_bproj_seq_arr[SW_MAX_FLEX_VERTS];
 static unsigned sw_flex_bproj_seq;
 
 static qboolean flex_mask_opaque_fast(const sw_flex_bproj_t *p0, const sw_flex_bproj_t *p1,
-	const sw_flex_bproj_t *p2, const sw_flex_rtri_t *triangle, const int v0, const int v1,
-	const int v2, const sw_image_t *image, const qboolean all_inside, const qboolean use_clut)
+	const sw_flex_bproj_t *p2, const sw_flex_rtri_t *triangle,
+	const int minimum_x, const int minimum_y, const int width, const int height,
+	const sw_image_t *image, const qboolean all_inside, const qboolean use_clut)
 {
-	(void)v0; (void)v1; (void)v2;
 	const int x0 = p0->ix, y0 = p0->iy;
 	const int x1 = p1->ix, y1 = p1->iy;
 	const int x2 = p2->ix, y2 = p2->iy;
-	const int minimum_x = min(x0, min(x1, x2));
-	const int maximum_x = max(x0, max(x1, x2));
-	const int width = maximum_x - minimum_x;
-	if (width < 1 || width > SW_FLEX_MASK_MAX)
-		return false;
-	const int minimum_y = min(y0, min(y1, y2));
-	const int maximum_y = max(y0, max(y1, y2));
-	const int height = maximum_y - minimum_y;
-	if (height < 1 || height > SW_FLEX_MASK_MAX)
-		return false;
 	if ((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0) <= 0)
 		return false;
-	const int iw = image->width;
-	const int ih = image->height;
-	const float fw = (float)iw;
-	const float fh = (float)ih;
 	const qboolean rect_inside = all_inside &&
 		minimum_x >= 0 && minimum_x + width < sw_width &&
 		minimum_y >= 0 && minimum_y + height < sw_height;
 	if (!use_clut && width <= 2 && height <= 2 && rect_inside)
 	{
-		if (!sw_flexlut_ready)
-			sw_flex_lut_init();
-		const int tx = ClampI(sw_lrint(triangle->st[0][0] * fw - 0.5f), 0, iw - 1);
-		const int ty = ClampI(sw_lrint(triangle->st[0][1] * fh - 0.5f), 0, ih - 1);
-		const uint16_t texel = image->pixels[ty * iw + tx];
+		const uint16_t texel = image->pixels[triangle->st_idx[0]];
 		if (texel != 0)
 		{
-			const uint16_t col = (uint16_t)(sw_flex5r_hi[p0->cr][(texel >> 11) & 31] |
+			const uint16_t col = (uint16_t)(sw_flex5r_hi[p0->cr][texel >> 11] |
 				sw_flex6g_mid[p0->cg][(texel >> 5) & 63] | sw_flex5lut[p0->cb][texel & 31]);
 			const uint32_t dk = p0->depth_key;
 			const size_t idx = (size_t)minimum_y * (size_t)sw_width + (size_t)minimum_x;
@@ -9666,75 +9580,70 @@ static qboolean flex_mask_opaque_fast(const sw_flex_bproj_t *p0, const sw_flex_b
 		++sw_stats.bench_flex_tris_mask;
 		return true;
 	}
-	flex_mask_vertex_t vertices[3];
-	vertices[0].x = x0; vertices[0].y = y0; vertices[0].depth = p0->depth_key;
-	vertices[1].x = x1; vertices[1].y = y1; vertices[1].depth = p1->depth_key;
-	vertices[2].x = x2; vertices[2].y = y2; vertices[2].depth = p2->depth_key;
+	uint32_t vdepth[3] = { p0->depth_key, p1->depth_key, p2->depth_key };
+	uint16_t vcolor[3];
+	byte vpaints[3];
 	if (use_clut && image->src8 != NULL)
 	{
 		const byte *const src8 = image->src8;
 		const uint16_t (*const clut)[256] = sw_shade_clut[sw_clut_cur];
-		const byte lvls[3] = { p0->ilvl, p1->ilvl, p2->ilvl };
 		if (width <= 2 && height <= 2 && all_inside)
 		{
-			const int tx = ClampI(sw_lrint(triangle->st[0][0] * fw - 0.5f), 0, iw - 1);
-			const int ty = ClampI(sw_lrint(triangle->st[0][1] * fh - 0.5f), 0, ih - 1);
-			const byte s8 = src8[ty * iw + tx];
+			const byte s8 = src8[triangle->st_idx[0]];
 			if (s8 != 255)
 			{
-				const uint16_t col = clut[lvls[0]][s8];
-				const uint32_t dk = vertices[0].depth;
+				const uint16_t col = clut[p0->ilvl][s8];
+				const uint32_t dk = vdepth[0];
 				const size_t idx = (size_t)minimum_y * (size_t)sw_width + (size_t)minimum_x;
+				unsigned writes = 0;
 				++sw_stats.bench_pixels_flex;
 				if (dk >= sw_depth[idx])
 				{
 					sw_color[idx] = col;
 					sw_depth[idx] = dk;
-					++sw_stats.depth_writes;
+					++writes;
 				}
 				if (width == 2 && minimum_x + 1 < sw_width && dk >= sw_depth[idx + 1])
 				{
 					sw_color[idx + 1] = col;
 					sw_depth[idx + 1] = dk;
-					++sw_stats.depth_writes;
+					++writes;
 				}
 				if (height == 2 && minimum_y + 1 < sw_height && dk >= sw_depth[idx + (size_t)sw_width])
 				{
 					sw_color[idx + (size_t)sw_width] = col;
 					sw_depth[idx + (size_t)sw_width] = dk;
-					++sw_stats.depth_writes;
+					++writes;
 				}
+				sw_stats.depth_writes += writes;
 			}
 			++sw_stats.triangles;
 			++sw_stats.flex_triangles;
 			++sw_stats.bench_flex_tris_mask;
 			return true;
 		}
+		const byte lvls[3] = { p0->ilvl, p1->ilvl, p2->ilvl };
+		const qboolean no_zero = image->no_zero_texel;
 		for (int corner = 0; corner < 3; ++corner)
 		{
-			const int tx = ClampI(sw_lrint(triangle->st[corner][0] * fw - 0.5f), 0, iw - 1);
-			const int ty = ClampI(sw_lrint(triangle->st[corner][1] * fh - 0.5f), 0, ih - 1);
-			const byte s8 = src8[ty * iw + tx];
-			vertices[corner].paints = image->no_zero_texel || s8 != 255;
-			vertices[corner].color = clut[lvls[corner]][s8];
+			const byte s8 = src8[triangle->st_idx[corner]];
+			vpaints[corner] = (byte)(no_zero || s8 != 255);
+			vcolor[corner] = clut[lvls[corner]][s8];
 		}
 	}
 	else
 	{
-		if (!sw_flexlut_ready)
-			sw_flex_lut_init();
 		if (width <= 4 && height <= 4 && rect_inside)
 		{
 			// Small opaque micro-triangle (<=4x4): single sample + precomputed offsets.
-			const int tx = ClampI(sw_lrint(triangle->st[0][0] * fw - 0.5f), 0, iw - 1);
-			const int ty = ClampI(sw_lrint(triangle->st[0][1] * fh - 0.5f), 0, ih - 1);
-			const uint16_t texel = image->pixels[ty * iw + tx];
+			const uint16_t texel = image->pixels[triangle->st_idx[0]];
 			if (texel != 0)
 			{
-				const uint16_t col = (uint16_t)(sw_flex5r_hi[p0->cr][(texel >> 11) & 31] |
+				const uint16_t col = (uint16_t)(sw_flex5r_hi[p0->cr][texel >> 11] |
 					sw_flex6g_mid[p0->cg][(texel >> 5) & 63] | sw_flex5lut[p0->cb][texel & 31]);
-				const uint32_t dk = vertices[0].depth;
-				const flex_mask_shape_t *shape = flex_mask_shape(vertices, minimum_x, minimum_y, width, height);
+				const uint32_t dk = vdepth[0];
+				const flex_mask_shape_t *shape = flex_mask_shape(x0 - minimum_x, y0 - minimum_y,
+					x1 - minimum_x, y1 - minimum_y, x2 - minimum_x, y2 - minimum_y, width, height);
 				const int cnt = shape->count;
 				const size_t base = (size_t)minimum_y * (size_t)sw_width + (size_t)minimum_x;
 				uint16_t *const fb_base = sw_color + base;
@@ -9759,30 +9668,29 @@ static qboolean flex_mask_opaque_fast(const sw_flex_bproj_t *p0, const sw_flex_b
 			++sw_stats.bench_flex_tris_mask;
 			return true;
 		}
+		const uint16_t *const pix = image->pixels;
+		const qboolean no_zero = image->no_zero_texel;
 		const sw_flex_bproj_t *ps[3] = { p0, p1, p2 };
 		for (int corner = 0; corner < 3; ++corner)
 		{
 			const sw_flex_bproj_t *bp = ps[corner];
-			const int tx = ClampI(sw_lrint(triangle->st[corner][0] * fw - 0.5f), 0, iw - 1);
-			const int ty = ClampI(sw_lrint(triangle->st[corner][1] * fh - 0.5f), 0, ih - 1);
-			const uint16_t texel = image->pixels[ty * iw + tx];
-			vertices[corner].paints = image->no_zero_texel || texel != 0;
-			vertices[corner].color = (uint16_t)(sw_flex5r_hi[bp->cr][(texel >> 11) & 31] |
+			const uint16_t texel = pix[triangle->st_idx[corner]];
+			vpaints[corner] = (byte)(no_zero || texel != 0);
+			vcolor[corner] = (uint16_t)(sw_flex5r_hi[bp->cr][texel >> 11] |
 				sw_flex6g_mid[bp->cg][(texel >> 5) & 63] | sw_flex5lut[bp->cb][texel & 31]);
 		}
 	}
-	const flex_mask_shape_t *shape = flex_mask_shape(vertices, minimum_x, minimum_y, width, height);
+	const flex_mask_shape_t *shape = flex_mask_shape(x0 - minimum_x, y0 - minimum_y,
+		x1 - minimum_x, y1 - minimum_y, x2 - minimum_x, y2 - minimum_y, width, height);
 	const int cnt = shape->count;
 	unsigned writes = 0;
-	if (rect_inside && vertices[0].paints && vertices[1].paints && vertices[2].paints)
+	if (rect_inside && (vpaints[0] & vpaints[1] & vpaints[2]))
 	{
 		const size_t base = (size_t)minimum_y * (size_t)sw_width + (size_t)minimum_x;
 		uint16_t *const fb_base = sw_color + base;
 		uint32_t *const zb_base = sw_depth + base;
 		const short *const offs = shape->offset;
 		const byte *const srcs = shape->source;
-		const uint32_t vdepth[3] = { vertices[0].depth, vertices[1].depth, vertices[2].depth };
-		const uint16_t vcolor[3] = { vertices[0].color, vertices[1].color, vertices[2].color };
 		for (int point = 0; point < cnt; ++point)
 		{
 			const int s = srcs[point];
@@ -9799,23 +9707,25 @@ static qboolean flex_mask_opaque_fast(const sw_flex_bproj_t *p0, const sw_flex_b
 	}
 	else
 	{
+		unsigned px_cnt = 0;
 		for (int point = 0; point < cnt; ++point)
 		{
-			const flex_mask_vertex_t *source = &vertices[shape->source[point]];
+			const int s = shape->source[point];
 			const int screen_x = minimum_x + shape->x[point];
 			const int screen_y = minimum_y + shape->y[point];
-			if (!source->paints || (unsigned)screen_x >= (unsigned)sw_width ||
+			if (!vpaints[s] || (unsigned)screen_x >= (unsigned)sw_width ||
 				(unsigned)screen_y >= (unsigned)sw_height)
 				continue;
 			const size_t index = (size_t)screen_y * (size_t)sw_width + (size_t)screen_x;
-			++sw_stats.bench_pixels_flex;
-			if (source->depth >= sw_depth[index])
+			++px_cnt;
+			if (vdepth[s] >= sw_depth[index])
 			{
-				sw_color[index] = source->color;
-				sw_depth[index] = source->depth;
+				sw_color[index] = vcolor[s];
+				sw_depth[index] = vdepth[s];
 				++writes;
 			}
 		}
+		sw_stats.bench_pixels_flex += px_cnt;
 	}
 	sw_stats.depth_writes += writes;
 	++sw_stats.triangles;
@@ -11654,7 +11564,7 @@ void SW_RasterFlexEntity(const entity_t *entity, const sw_model_t *model, const 
 		!isfinite(entity->scale) || entity->scale <= 0.0f || !isfinite(entity->backlerp) ||
 		!isfinite(entity->angles[0]) || !isfinite(entity->angles[1]) || !isfinite(entity->angles[2]))
 		return;
-	const sw_flex_t *flex = model->flex;
+	sw_flex_t *flex = model->flex;
 	const int frame_index = flex_model_frame_index(model, entity->frame);
 	const int old_frame_index = flex_model_frame_index(model, entity->oldframe);
 	const sw_flex_frame_t *frame = &flex->frames[frame_index];
@@ -12030,6 +11940,13 @@ void SW_RasterFlexEntity(const entity_t *entity, const sw_model_t *model, const 
 		sw_wind = sw_ri.Cvar_Get("r_swwind", env != NULL ? env : "1", 0);
 	}
 	const qboolean wind_enabled = sw_wind != NULL && sw_wind->value != 0.0f;
+	if (!sw_flexlut_ready)
+		sw_flex_lut_init();
+	if (sw_flex_mask_stride != sw_width)
+	{
+		memset(sw_flex_mask_cache, 0, sizeof(sw_flex_mask_cache));
+		sw_flex_mask_stride = sw_width;
+	}
 	const sw_image_t *clut_selected_skin = NULL;
 	for (int mesh_index = 0; mesh_index < flex->header.num_mesh_nodes; ++mesh_index)
 	{
@@ -12096,8 +12013,25 @@ void SW_RasterFlexEntity(const entity_t *entity, const sw_model_t *model, const 
 		};
 		const float skin_fw = (float)skin->width;
 		const float skin_fh = (float)skin->height;
-		const sw_flex_mesh_t *mesh = &flex->meshes[mesh_index];
+		sw_flex_mesh_t *mesh = &flex->meshes[mesh_index];
 		const int tri_end = mesh->start_tri + mesh->num_tris;
+		if (mesh->st_w != skin->width || mesh->st_h != skin->height)
+		{
+			const int iw = skin->width;
+			const int ih = skin->height;
+			for (int ti = mesh->start_tri; ti < tri_end; ++ti)
+			{
+				sw_flex_rtri_t *rt = &flex->rtri[ti];
+				for (int c = 0; c < 3; ++c)
+				{
+					const int tx = ClampI(sw_lrint(rt->st[c][0] * skin_fw - 0.5f), 0, iw - 1);
+					const int ty = ClampI(sw_lrint(rt->st[c][1] * skin_fh - 0.5f), 0, ih - 1);
+					rt->st_idx[c] = ty * iw + tx;
+				}
+			}
+			mesh->st_w = iw;
+			mesh->st_h = ih;
+		}
 		for (int ti = mesh->start_tri; ti < tri_end; ++ti)
 		{
 			const sw_flex_rtri_t *rt = &flex->rtri[ti];
@@ -12123,7 +12057,6 @@ void SW_RasterFlexEntity(const entity_t *entity, const sw_model_t *model, const 
 					++sw_stats.bench_flex_tris_wind;
 					continue;
 				}
-				sw_bench_tri_category = 1;
 				++sw_stats.bench_flex_tris;
 				if (mesh_opaque)
 				{
@@ -12136,11 +12069,13 @@ void SW_RasterFlexEntity(const entity_t *entity, const sw_model_t *model, const 
 					const int max_y = max(y0, max(y1, y2));
 					const int mh = max_y - min_y;
 					if (mw >= 1 && mw <= SW_FLEX_MASK_MAX && mh >= 1 && mh <= SW_FLEX_MASK_MAX &&
-						flex_mask_opaque_fast(p0, p1, p2, rt, v0, v1, v2, skin, o_any == 0, mesh_clut))
+						flex_mask_opaque_fast(p0, p1, p2, rt, min_x, min_y, mw, mh, skin, o_any == 0, mesh_clut))
 					{
 						++sw_stats.bench_flex_tris_fast;
+						continue;
 					}
-					else if (affine_on)
+					sw_bench_tri_category = 1;
+					if (affine_on)
 					{
 						const float i0 = fullbright ? 1.0f : intensities[v0];
 						const float i1 = fullbright ? 1.0f : intensities[v1];
@@ -12180,9 +12115,11 @@ void SW_RasterFlexEntity(const entity_t *entity, const sw_model_t *model, const 
 						span_raster_flex_opaque(corners[0], corners[1], corners[2], skin);
 						++sw_stats.bench_flex_tris_fast;
 					}
+					sw_bench_tri_category = 0;
 				}
 				else
 				{
+					sw_bench_tri_category = 1;
 					flex_screen_vertex_t corners[3];
 					const sw_flex_bproj_t *ps[3] = { p0, p1, p2 };
 					const int vis[3] = { v0, v1, v2 };
@@ -12202,8 +12139,8 @@ void SW_RasterFlexEntity(const entity_t *entity, const sw_model_t *model, const 
 					}
 					dispatch_flex_screen_triangle(corners[0], corners[1], corners[2], skin, opaque_depth, additive);
 					++sw_stats.bench_flex_tris_fast;
+					sw_bench_tri_category = 0;
 				}
-				sw_bench_tri_category = 0;
 				continue;
 			}
 			// Straddles near plane: general 3D clip path.

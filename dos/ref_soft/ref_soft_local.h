@@ -150,6 +150,9 @@ typedef struct sw_flex_mesh_s {
 	// load; lets the entity walker reject a whole limb by its screen bbox.
 	int *vert_indices;
 	int vert_count;
+	// Cached skin dimensions for precomputed sw_flex_rtri_t.st_idx[] lookups.
+	int st_w;
+	int st_h;
 } sw_flex_mesh_t;
 
 // Load-expanded per-triangle records: fan/strip glcmd blocks flattened to flat
@@ -158,6 +161,7 @@ typedef struct sw_flex_mesh_s {
 typedef struct sw_flex_rtri_s {
 	int vi[3];
 	float st[3][2];
+	int st_idx[3];
 } sw_flex_rtri_t;
 
 typedef struct sw_flex_s {
