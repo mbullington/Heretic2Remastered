@@ -6469,6 +6469,427 @@ static void draw_variable_sprite(const entity_t *entity, const sw_model_t *model
 			entity->numVerts, sprite_variant_image(entity, model), 1);
 }
 
+typedef struct sw_line_vtx_s {
+	float x, y, iz, u, v;
+} sw_line_vtx_t;
+
+static void sw_line_tri_fast(const sw_line_vtx_t *a, const sw_line_vtx_t *b, const sw_line_vtx_t *c,
+	const sw_image_t *image, const uint16_t *rhi, const uint16_t *gmid, const byte *blut,
+	const byte *rlut, const byte *glut, const unsigned salpha,
+	const qboolean additive, const qboolean depth_write, const qboolean no_depth_test)
+{
+	if ((a->x < 0.0f && b->x < 0.0f && c->x < 0.0f) ||
+		(a->x >= (float)sw_width && b->x >= (float)sw_width && c->x >= (float)sw_width) ||
+		(a->y < 0.0f && b->y < 0.0f && c->y < 0.0f) ||
+		(a->y >= (float)sw_height && b->y >= (float)sw_height && c->y >= (float)sw_height))
+	{
+		++sw_stats.bench_flex_tris_bbox;
+		return;
+	}
+	const float x10 = b->x - a->x, y10 = b->y - a->y;
+	const float x20 = c->x - a->x, y20 = c->y - a->y;
+	const float denom = x10 * y20 - x20 * y10;
+	if (!isfinite(denom) || fabsf(denom) < 0.0001f)
+		return;
+	const sw_line_vtx_t *verts[3] = { a, b, c };
+	int top = 0, bottom = 0;
+	if (verts[1]->y < verts[top]->y) top = 1;
+	if (verts[2]->y < verts[top]->y) top = 2;
+	if (verts[1]->y > verts[bottom]->y) bottom = 1;
+	if (verts[2]->y > verts[bottom]->y) bottom = 2;
+	const int scan_first = ClampI(sw_ceil_int(verts[top]->y - 0.5f), 0, sw_height - 1);
+	const int scan_last = ClampI(sw_ceil_int(verts[bottom]->y - 0.5f) - 1, 0, sw_height - 1);
+	if (scan_first > scan_last)
+		return;
+
+	const float inv = 1.0f / denom;
+	const float gu_x = ((b->u - a->u) * y20 - (c->u - a->u) * y10) * inv;
+	const float gu_y = ((c->u - a->u) * x10 - (b->u - a->u) * x20) * inv;
+	const float gv_x = ((b->v - a->v) * y20 - (c->v - a->v) * y10) * inv;
+	const float gv_y = ((c->v - a->v) * x10 - (b->v - a->v) * x20) * inv;
+	const float gw_x = ((b->iz - a->iz) * y20 - (c->iz - a->iz) * y10) * inv;
+	const float gw_y = ((c->iz - a->iz) * x10 - (b->iz - a->iz) * x20) * inv;
+
+	const int du = sw_lrint(gu_x * 65536.0f);
+	const int dt = sw_lrint(gv_x * 65536.0f);
+	const int du_y = sw_lrint(gu_y * 65536.0f);
+	const int dt_y = sw_lrint(gv_y * 65536.0f);
+	const int ikey_dx = sw_lrint(gw_x * SW_DEPTH_SCALE);
+	const int ikey_dy = sw_lrint(gw_y * SW_DEPTH_SCALE);
+	const float u0_fp = a->u * 65536.0f;
+	const float v0_fp = a->v * 65536.0f;
+	const float gux_fp = gu_x * 65536.0f, guy_fp = gu_y * 65536.0f;
+	const float gvx_fp = gv_x * 65536.0f, gvy_fp = gv_y * 65536.0f;
+	const qboolean int_step_ok =
+		fabsf(gux_fp) < 4e6f && fabsf(guy_fp) < 4e6f &&
+		fabsf(gvx_fp) < 4e6f && fabsf(gvy_fp) < 4e6f &&
+		fabsf(gw_x * SW_DEPTH_SCALE) < 4e6f && fabsf(gw_y * SW_DEPTH_SCALE) < 4e6f;
+
+	const int iw = image->width;
+	const int ih = image->height;
+	const int iwm1 = iw - 1;
+	const int ihm1 = ih - 1;
+	const uint16_t *const tex = image->pixels;
+	const qboolean single_texel = (iw == 1 && ih == 1);
+	const unsigned dw = 255u - salpha;
+	uint32_t const_add = 0;
+	if (single_texel && additive && tex[0] != 0)
+	{
+		const uint16_t t0 = tex[0];
+		if (salpha == 255u)
+			const_add = ((uint32_t)gmid[(t0 >> 5) & 63u] << 16) |
+				(uint32_t)rhi[(t0 >> 11) & 31u] | (uint32_t)blut[t0 & 31u];
+		else
+			const_add = ((((unsigned)glut[(t0 >> 5) & 63u] * salpha * 0x8081u) >> 23) << 21) |
+				((((unsigned)rlut[(t0 >> 11) & 31u] * salpha * 0x8081u) >> 23) << 11) |
+				(((unsigned)blut[t0 & 31u] * salpha * 0x8081u) >> 23);
+	}
+
+	int left_prev = top, left_cur = top, right_prev = top, right_cur = top;
+	float left_x = 0.0f, right_x = 0.0f, left_slope = 0.0f, right_slope = 0.0f;
+	int left_ix = 0, right_ix = 0, left_istep = 0, right_istep = 0;
+	qboolean edges_fixed = false;
+	int y = scan_first;
+	while (left_cur != bottom && verts[left_cur]->y <= (y + 0.5f))
+	{
+		left_prev = left_cur;
+		if (++left_cur == 3) left_cur = 0;
+	}
+	while (right_cur != bottom && verts[right_cur]->y <= (y + 0.5f))
+	{
+		right_prev = right_cur;
+		if (--right_cur < 0) right_cur = 2;
+	}
+	{
+		const sw_line_vtx_t *lp0 = verts[left_prev], *lp1 = verts[left_cur];
+		const sw_line_vtx_t *rp0 = verts[right_prev], *rp1 = verts[right_cur];
+		left_slope = (lp1->y > lp0->y) ? (lp1->x - lp0->x) / (lp1->y - lp0->y) : 0.0f;
+		left_x = lp0->x + (lp1->y > lp0->y ? ((y + 0.5f) - lp0->y) * left_slope : 0.0f);
+		right_slope = (rp1->y > rp0->y) ? (rp1->x - rp0->x) / (rp1->y - rp0->y) : 0.0f;
+		right_x = rp0->x + (rp1->y > rp0->y ? ((y + 0.5f) - rp0->y) * right_slope : 0.0f);
+		edges_fixed = fabsf(left_x) < 16000.0f && fabsf(left_slope) < 8192.0f &&
+			fabsf(right_x) < 16000.0f && fabsf(right_slope) < 8192.0f;
+		if (edges_fixed)
+		{
+			left_ix = sw_lrint(left_x * 65536.0f);
+			left_istep = sw_lrint(left_slope * 65536.0f);
+			right_ix = sw_lrint(right_x * 65536.0f);
+			right_istep = sw_lrint(right_slope * 65536.0f);
+		}
+	}
+	unsigned writes = 0;
+	while (y <= scan_last)
+	{
+		if (left_cur == bottom && right_cur == bottom && verts[bottom]->y < (y + 0.5f) - 1.0f)
+			break;
+		int phase_last = scan_last;
+		if (left_cur != bottom)
+			phase_last = min(phase_last, sw_ceil_int(verts[left_cur]->y - 0.5f) - 1);
+		if (right_cur != bottom)
+			phase_last = min(phase_last, sw_ceil_int(verts[right_cur]->y - 0.5f) - 1);
+		if (phase_last < y)
+			phase_last = y;
+		int x_ref = 0, iu_ref = 0, it_ref = 0;
+		uint32_t ikey_ref = 0;
+		qboolean phase_int = false;
+		if (edges_fixed && int_step_ok)
+		{
+			const int min_ix0 = left_ix < right_ix ? left_ix : right_ix;
+			x_ref = ClampI((min_ix0 + 0x7FFF) >> 16, 0, sw_width - 1);
+			const float yc0 = (float)y + 0.5f - a->y;
+			const float xc0 = (float)x_ref + 0.5f - a->x;
+			const float w0 = a->iz + gw_x * xc0 + gw_y * yc0;
+			const float u0_c = u0_fp + gux_fp * xc0 + guy_fp * yc0;
+			const float v0_c = v0_fp + gvx_fp * xc0 + gvy_fp * yc0;
+			if (w0 > 0.0f && fabsf(u0_c) < 1e9f && fabsf(v0_c) < 1e9f)
+			{
+				iu_ref = sw_lrint(u0_c);
+				it_ref = sw_lrint(v0_c);
+				ikey_ref = sw_depth_key(w0);
+				phase_int = true;
+			}
+		}
+		if (phase_int && additive && salpha == 255u && !single_texel && !no_depth_test)
+		{
+			const int rows = phase_last - y + 1;
+			sw_stats.bench_flex_spans += (unsigned)rows;
+			uint16_t *fb_row = sw_color + (size_t)y * (size_t)sw_width;
+			const uint32_t *zb_row = sw_depth + (size_t)y * (size_t)sw_width;
+			unsigned px_acc = 0, blk_acc = 0;
+			for (; y <= phase_last; ++y, fb_row += sw_width, zb_row += sw_width)
+			{
+				const int min_ix = left_ix < right_ix ? left_ix : right_ix;
+				const int max_ix = left_ix > right_ix ? left_ix : right_ix;
+				const int xa = ClampI((min_ix + 0x7FFF) >> 16, 0, sw_width - 1);
+				const int xb = ClampI(((max_ix + 0x7FFF) >> 16) - 1, 0, sw_width - 1);
+				left_ix += left_istep;
+				right_ix += right_istep;
+				if (xa <= xb)
+				{
+					const int dx = xa - x_ref;
+					int iu = iu_ref + dx * du;
+					int it = it_ref + dx * dt;
+					uint32_t ikey = ikey_ref + (uint32_t)(dx * ikey_dx);
+					++blk_acc;
+					px_acc += (unsigned)(xb - xa + 1);
+					for (int x = xa; x <= xb; ++x, iu += du, it += dt, ikey += (uint32_t)ikey_dx)
+					{
+						if (ikey < zb_row[x])
+							continue;
+						int tx = iu >> 16;
+						int ty = it >> 16;
+						if ((unsigned)tx >= (unsigned)iw) tx = tx < 0 ? 0 : iwm1;
+						if ((unsigned)ty >= (unsigned)ih) ty = ty < 0 ? 0 : ihm1;
+						const uint16_t texel = tex[ty * iw + tx];
+						if (texel == 0)
+							continue;
+						const uint32_t add = ((uint32_t)gmid[(texel >> 5) & 63u] << 16) |
+							(uint32_t)rhi[(texel >> 11) & 31u] |
+							(uint32_t)blut[texel & 31u];
+						if (add == 0)
+							continue;
+						const uint32_t d = fb_row[x];
+						uint32_t s = ((d | (d << 16)) & 0x07E0F81Fu) + add;
+						const uint32_t ov = s & 0x08010020u;
+						if (ov != 0)
+							s = (s | ((ov - (ov >> 5)) | (ov >> 6))) & 0x07E0F81Fu;
+						fb_row[x] = (uint16_t)(s | (s >> 16));
+					}
+				}
+				iu_ref += du_y;
+				it_ref += dt_y;
+				ikey_ref += (uint32_t)ikey_dy;
+			}
+			sw_stats.bench_flex_blocks += blk_acc;
+			sw_stats.bench_pixels_flex += px_acc;
+		}
+		else
+		for (; y <= phase_last; ++y)
+		{
+			++sw_stats.bench_flex_spans;
+			int xa, xb;
+			if (edges_fixed)
+			{
+				const int min_ix = left_ix < right_ix ? left_ix : right_ix;
+				const int max_ix = left_ix > right_ix ? left_ix : right_ix;
+				xa = ClampI((min_ix + 0x7FFF) >> 16, 0, sw_width - 1);
+				xb = ClampI(((max_ix + 0x7FFF) >> 16) - 1, 0, sw_width - 1);
+				left_ix += left_istep;
+				right_ix += right_istep;
+			}
+			else
+			{
+				xa = ClampI(sw_ceil_int(min(left_x, right_x) - 0.5f), 0, sw_width - 1);
+				xb = ClampI(sw_ceil_int(max(left_x, right_x) - 0.5f) - 1, 0, sw_width - 1);
+				left_x += left_slope;
+				right_x += right_slope;
+			}
+			if (xa > xb)
+				continue;
+			const float yc = (float)y + 0.5f - a->y;
+			const float xc = (float)xa + 0.5f - a->x;
+			const float w = a->iz + gw_x * xc + gw_y * yc;
+			if (w <= 0.0f)
+				continue;
+			uint32_t ikey = sw_depth_key(w);
+			const int span_len = xb - xa + 1;
+			++sw_stats.bench_flex_blocks;
+			sw_stats.bench_pixels_flex += (unsigned)span_len;
+			uint16_t *const fb_row = sw_color + (size_t)y * (size_t)sw_width;
+			uint32_t *const zb_row = sw_depth + (size_t)y * (size_t)sw_width;
+			if (additive)
+			{
+				if (single_texel)
+				{
+					if (const_add != 0)
+					{
+						for (int x = xa; x <= xb; ++x, ikey += (uint32_t)ikey_dx)
+						{
+							if (no_depth_test || ikey >= zb_row[x])
+							{
+								const uint32_t d = fb_row[x];
+								uint32_t s = ((d | (d << 16)) & 0x07E0F81Fu) + const_add;
+								const uint32_t ov = s & 0x08010020u;
+								if (ov != 0)
+									s = (s | ((ov - (ov >> 5)) | (ov >> 6))) & 0x07E0F81Fu;
+								fb_row[x] = (uint16_t)(s | (s >> 16));
+							}
+						}
+					}
+				}
+				else if (salpha == 255u)
+				{
+					int iu = sw_lrint(u0_fp + gux_fp * xc + guy_fp * yc);
+					int it = sw_lrint(v0_fp + gvx_fp * xc + gvy_fp * yc);
+					for (int x = xa; x <= xb; ++x, iu += du, it += dt, ikey += (uint32_t)ikey_dx)
+					{
+						if (no_depth_test || ikey >= zb_row[x])
+						{
+							int tx = iu >> 16;
+							int ty = it >> 16;
+							if ((unsigned)tx >= (unsigned)iw) tx = tx < 0 ? 0 : iwm1;
+							if ((unsigned)ty >= (unsigned)ih) ty = ty < 0 ? 0 : ihm1;
+							const uint16_t texel = tex[ty * iw + tx];
+							if (texel != 0)
+							{
+								const uint32_t add = ((uint32_t)gmid[(texel >> 5) & 63u] << 16) |
+									(uint32_t)rhi[(texel >> 11) & 31u] |
+									(uint32_t)blut[texel & 31u];
+								if (add != 0)
+								{
+									const uint32_t d = fb_row[x];
+									uint32_t s = ((d | (d << 16)) & 0x07E0F81Fu) + add;
+									const uint32_t ov = s & 0x08010020u;
+									if (ov != 0)
+										s = (s | ((ov - (ov >> 5)) | (ov >> 6))) & 0x07E0F81Fu;
+									fb_row[x] = (uint16_t)(s | (s >> 16));
+								}
+							}
+						}
+					}
+				}
+				else
+				{
+					int iu = sw_lrint(u0_fp + gux_fp * xc + guy_fp * yc);
+					int it = sw_lrint(v0_fp + gvx_fp * xc + gvy_fp * yc);
+					for (int x = xa; x <= xb; ++x, iu += du, it += dt, ikey += (uint32_t)ikey_dx)
+					{
+						if (no_depth_test || ikey >= zb_row[x])
+						{
+							int tx = iu >> 16;
+							int ty = it >> 16;
+							if ((unsigned)tx >= (unsigned)iw) tx = tx < 0 ? 0 : iwm1;
+							if ((unsigned)ty >= (unsigned)ih) ty = ty < 0 ? 0 : ihm1;
+							const uint16_t texel = tex[ty * iw + tx];
+							if (texel != 0)
+							{
+								const uint32_t add =
+									((((unsigned)glut[(texel >> 5) & 63u] * salpha * 0x8081u) >> 23) << 21) |
+									((((unsigned)rlut[(texel >> 11) & 31u] * salpha * 0x8081u) >> 23) << 11) |
+									(((unsigned)blut[texel & 31u] * salpha * 0x8081u) >> 23);
+								if (add != 0)
+								{
+									const uint32_t d = fb_row[x];
+									uint32_t s = ((d | (d << 16)) & 0x07E0F81Fu) + add;
+									const uint32_t ov = s & 0x08010020u;
+									if (ov != 0)
+										s = (s | ((ov - (ov >> 5)) | (ov >> 6))) & 0x07E0F81Fu;
+									fb_row[x] = (uint16_t)(s | (s >> 16));
+								}
+							}
+						}
+					}
+				}
+			}
+			else if (salpha == 255u)
+			{
+				int iu = sw_lrint(u0_fp + gux_fp * xc + guy_fp * yc);
+				int it = sw_lrint(v0_fp + gvx_fp * xc + gvy_fp * yc);
+				for (int x = xa; x <= xb; ++x, iu += du, it += dt, ikey += (uint32_t)ikey_dx)
+				{
+					if (no_depth_test || ikey >= zb_row[x])
+					{
+						int tx = iu >> 16;
+						int ty = it >> 16;
+						if ((unsigned)tx >= (unsigned)iw) tx = tx < 0 ? 0 : iwm1;
+						if ((unsigned)ty >= (unsigned)ih) ty = ty < 0 ? 0 : ihm1;
+						const uint16_t texel = tex[ty * iw + tx];
+						if (texel != 0)
+						{
+							fb_row[x] = (uint16_t)(rhi[(texel >> 11) & 31u] |
+								gmid[(texel >> 5) & 63u] | blut[texel & 31u]);
+							if (depth_write && !no_depth_test)
+							{
+								zb_row[x] = ikey;
+								++writes;
+							}
+						}
+					}
+				}
+			}
+			else
+			{
+				int iu = sw_lrint(u0_fp + gux_fp * xc + guy_fp * yc);
+				int it = sw_lrint(v0_fp + gvx_fp * xc + gvy_fp * yc);
+				for (int x = xa; x <= xb; ++x, iu += du, it += dt, ikey += (uint32_t)ikey_dx)
+				{
+					if (no_depth_test || ikey >= zb_row[x])
+					{
+						int tx = iu >> 16;
+						int ty = it >> 16;
+						if ((unsigned)tx >= (unsigned)iw) tx = tx < 0 ? 0 : iwm1;
+						if ((unsigned)ty >= (unsigned)ih) ty = ty < 0 ? 0 : ihm1;
+						const uint16_t texel = tex[ty * iw + tx];
+						if (texel != 0)
+						{
+							const uint16_t dst = fb_row[x];
+							const unsigned ra = (unsigned)rlut[(texel >> 11) & 31u] * salpha + 1u + ((dst >> 11) & 31u) * dw;
+							const unsigned ga = (unsigned)glut[(texel >> 5) & 63u] * salpha + 1u + ((dst >> 5) & 63u) * dw;
+							const unsigned ba = (unsigned)blut[texel & 31u] * salpha + 1u + (dst & 31u) * dw;
+							fb_row[x] = (uint16_t)((((ra + (ra >> 8)) >> 8) << 11) |
+								(((ga + (ga >> 8)) >> 8) << 5) | ((ba + (ba >> 8)) >> 8));
+						}
+					}
+				}
+			}
+		}
+		if (y > scan_last)
+			break;
+		qboolean left_changed = false, right_changed = false;
+		if (left_cur != bottom && verts[left_cur]->y <= (y + 0.5f))
+		{
+			do {
+				left_prev = left_cur;
+				if (++left_cur == 3) left_cur = 0;
+			} while (left_cur != bottom && verts[left_cur]->y <= (y + 0.5f));
+			const sw_line_vtx_t *lp0 = verts[left_prev], *lp1 = verts[left_cur];
+			left_slope = (lp1->y > lp0->y) ? (lp1->x - lp0->x) / (lp1->y - lp0->y) : 0.0f;
+			left_x = lp0->x + (lp1->y > lp0->y ? ((y + 0.5f) - lp0->y) * left_slope : 0.0f);
+			left_changed = true;
+		}
+		if (right_cur != bottom && verts[right_cur]->y <= (y + 0.5f))
+		{
+			do {
+				right_prev = right_cur;
+				if (--right_cur < 0) right_cur = 2;
+			} while (right_cur != bottom && verts[right_cur]->y <= (y + 0.5f));
+			const sw_line_vtx_t *rp0 = verts[right_prev], *rp1 = verts[right_cur];
+			right_slope = (rp1->y > rp0->y) ? (rp1->x - rp0->x) / (rp1->y - rp0->y) : 0.0f;
+			right_x = rp0->x + (rp1->y > rp0->y ? ((y + 0.5f) - rp0->y) * right_slope : 0.0f);
+			right_changed = true;
+		}
+		if (left_changed || right_changed)
+		{
+			const qboolean was_fixed = edges_fixed;
+			if (was_fixed)
+			{
+				if (!left_changed)
+					left_x = (float)left_ix * (1.0f / 65536.0f);
+				if (!right_changed)
+					right_x = (float)right_ix * (1.0f / 65536.0f);
+			}
+			edges_fixed = fabsf(left_x) < 16000.0f && fabsf(left_slope) < 8192.0f &&
+				fabsf(right_x) < 16000.0f && fabsf(right_slope) < 8192.0f;
+			if (edges_fixed)
+			{
+				if (left_changed || !was_fixed)
+				{
+					left_ix = sw_lrint(left_x * 65536.0f);
+					left_istep = sw_lrint(left_slope * 65536.0f);
+				}
+				if (right_changed || !was_fixed)
+				{
+					right_ix = sw_lrint(right_x * 65536.0f);
+					right_istep = sw_lrint(right_slope * 65536.0f);
+				}
+			}
+		}
+	}
+	sw_stats.depth_writes += writes;
+	++sw_stats.triangles;
+	++sw_stats.flex_triangles;
+}
+
 static void draw_line_sprite(const entity_t *entity, const sw_model_t *model)
 {
 	// Quick near-clip & frustum reject before CrossProduct/sqrtf/draw_sprite_poly.
@@ -6515,6 +6936,72 @@ static void draw_line_sprite(const entity_t *entity, const sw_model_t *model)
 			++sw_stats.sprite_entities;
 			++sw_stats.line_sprites;
 			return;
+		}
+		// Fast direct screen-space projection + integer affine rasterizer:
+		// dir is perpendicular to view_forward, so corner Z equals zs/ze
+		// identically without world_to_view, clip_near, or per-span 1/w.
+		const float z_tol = (entity->flags & (RF_TRANS_ADD | RF_TRANS_ADD_ALPHA)) ? 0.50f : 0.15f;
+		if (sw_spans_enabled_frame && sw_dbg_tag_x < 0 &&
+			fabsf(inv_zs - inv_ze) <= z_tol * max(inv_zs, inv_ze))
+		{
+			vec3_t diff;
+			diff[0] = entity->endpos[0] - entity->startpos[0];
+			diff[1] = entity->endpos[1] - entity->startpos[1];
+			diff[2] = entity->endpos[2] - entity->startpos[2];
+			vec3_t dir;
+			CrossProduct(diff, view_forward, dir);
+			if (!normalize_checked(dir))
+				return;
+			const sw_image_t *image = sprite_variant_image(entity, model);
+			if (image != NULL && image->pixels != NULL)
+			{
+				float color[4];
+				const qboolean additive = sprite_blend(entity, color);
+				const qboolean no_depth_test = (entity->flags & RF_NODEPTHTEST) != 0;
+				const qboolean depth_write = !additive && entity->color.a == 255 && !no_depth_test;
+				if (!sw_flexlut_ready)
+					sw_flex_lut_init();
+				const int cr = ClampI(sw_lrint(color[0] * 256.0f), 0, 512);
+				const int cg = ClampI(sw_lrint(color[1] * 256.0f), 0, 512);
+				const int cb = ClampI(sw_lrint(color[2] * 256.0f), 0, 512);
+				const int ca = ClampI(sw_lrint(color[3] * 256.0f), 0, 512);
+				const unsigned salpha = min(255u, (255u * (unsigned)ca + 128u) >> 8);
+				if (salpha != 0u)
+				{
+					const float dx_v = dot3(dir, view_right);
+					const float dy_v = dot3(dir, view_up);
+					const float s0_half = entity->scale * 0.5f;
+					const float s1_half = entity->scale2 * 0.5f;
+					const float hx0 = dx_v * s0_half * projection_x * inv_zs;
+					const float hy0 = -dy_v * s0_half * projection_y * inv_zs;
+					const float hx1 = dx_v * s1_half * projection_x * inv_ze;
+					const float hy1 = -dy_v * s1_half * projection_y * inv_ze;
+					const float tile = entity->tile > 0.0f ? entity->tile : 1.0f;
+					const float fw = (float)image->width;
+					const float fh = (float)image->height;
+					const float vt0 = entity->tileoffset * fh;
+					const float vt1 = (entity->tileoffset + tile) * fh;
+					const sw_line_vtx_t v0 = { sx0 - hx0, sy0 - hy0, inv_zs, 0.0f, vt0 };
+					const sw_line_vtx_t v1 = { sx0 + hx0, sy0 + hy0, inv_zs, fw, vt0 };
+					const sw_line_vtx_t v2 = { sx1 + hx1, sy1 + hy1, inv_ze, fw, vt1 };
+					const uint16_t *const rhi = sw_flex5r_hi[cr];
+					const uint16_t *const gmid = sw_flex6g_mid[cg];
+					const byte *const blut = sw_flex5lut[cb];
+					const byte *const rlut = sw_flex5lut[cr];
+					const byte *const glut = sw_flex6lut[cg];
+					sw_line_tri_fast(&v0, &v1, &v2, image, rhi, gmid, blut, rlut, glut,
+						salpha, additive, depth_write, no_depth_test);
+					if (s1_half != 0.0f)
+					{
+						const sw_line_vtx_t v3 = { sx1 - hx1, sy1 - hy1, inv_ze, 0.0f, vt1 };
+						sw_line_tri_fast(&v0, &v2, &v3, image, rhi, gmid, blut, rlut, glut,
+							salpha, additive, depth_write, no_depth_test);
+					}
+				}
+				++sw_stats.sprite_entities;
+				++sw_stats.line_sprites;
+				return;
+			}
 		}
 	}
 	vec3_t diff;
