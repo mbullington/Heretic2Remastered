@@ -2287,8 +2287,79 @@ __asm__(
 	"fmul DWORD PTR [_sw_wsp_ctx+60]\n"
 	"fadd DWORD PTR [_sw_wsp_ctx+36]\n"
 	"fstp DWORD PTR [esp+48]\n"
+	"cmp DWORD PTR [_sw_wsp_ctx+52], 0\n"
+	"jne sw_wsp_blk_loop\n"
+	"mov eax, DWORD PTR [esp+52]\n"
+	"sub eax, 0x2B8CBCCC\n"
+	"cmp eax, 0x13F33CA6\n"
+	"ja sw_wsp_blk_loop\n"
+	"fld1\n"
+	"fdiv DWORD PTR [esp+52]\n"
+	"mov eax, DWORD PTR [esp+0]\n"
+	"mov edi, DWORD PTR [_sw_wsp_ctx+0]\n"
+	"lea edi, [edi+eax*2]\n"
+	"mov esi, DWORD PTR [_sw_wsp_ctx+4]\n"
+	"lea esi, [esi+eax*4]\n"
+	"mov eax, DWORD PTR [esp+8]\n"
+	"mov DWORD PTR [esp+4], eax\n"
+	"mov DWORD PTR [esp+56], eax\n"
+	"fld DWORD PTR [esp+52]\n"
+	"fmul DWORD PTR [_sw_depth_scale_f]\n"
+	"fistp DWORD PTR [esp+40]\n"
+	"fld DWORD PTR [_sw_wsp_ctx+44]\n"
+	"fmul st(0), st(1)\n"
+	"fistp DWORD PTR [esp+32]\n"
+	"fld DWORD PTR [_sw_wsp_ctx+48]\n"
+	"fmul st(0), st(1)\n"
+	"fistp DWORD PTR [esp+36]\n"
+	"fild DWORD PTR [esp+0]\n"
+	"fld st(0)\n"
+	"fmul DWORD PTR [_sw_wsp_ctx+44]\n"
+	"fadd DWORD PTR [esp+44]\n"
+	"fmul st(0), st(2)\n"
+	"fistp DWORD PTR [esp+24]\n"
+	"fmul DWORD PTR [_sw_wsp_ctx+48]\n"
+	"fadd DWORD PTR [esp+48]\n"
+	"fmulp st(1), st(0)\n"
+	"fistp DWORD PTR [esp+28]\n"
+	"mov ecx, DWORD PTR [_sw_wsp_ctx+68]\n"
+	"mov eax, DWORD PTR [esp+24]\n"
+	"cmp eax, ecx\n"
+	"ja sw_wsp_blk_loop\n"
+	"mov ebx, DWORD PTR [esp+56]\n"
+	"dec ebx\n"
+	"mov edx, DWORD PTR [esp+32]\n"
+	"imul edx, ebx\n"
+	"add edx, eax\n"
+	"cmp edx, ecx\n"
+	"ja sw_wsp_blk_loop\n"
+	"mov ecx, DWORD PTR [_sw_wsp_ctx+72]\n"
+	"mov eax, DWORD PTR [esp+28]\n"
+	"cmp eax, ecx\n"
+	"ja sw_wsp_blk_loop\n"
+	"mov edx, DWORD PTR [esp+36]\n"
+	"imul edx, ebx\n"
+	"add edx, eax\n"
+	"cmp edx, ecx\n"
+	"ja sw_wsp_blk_loop\n"
+	"mov DWORD PTR [esp+8], 0\n"
+	"inc DWORD PTR [_sw_wsp_ctx+104]\n"
+	"mov ecx, DWORD PTR [_sw_wsp_ctx+76]\n"
+	"mov edx, DWORD PTR [esp+32]\n"
+	"shl edx, cl\n"
+	"mov DWORD PTR [_sw_world_surf_ctx+28], edx\n"
+	"mov edx, DWORD PTR [esp+24]\n"
+	"shl edx, cl\n"
+	"mov DWORD PTR [esp+24], edx\n"
+	"mov edx, DWORD PTR [esp+36]\n"
+	"shl edx, 8\n"
+	"mov DWORD PTR [_sw_world_surf_ctx+32], edx\n"
+	"shl eax, 8\n"
+	"jmp sw_wsp_paint_ready\n"
 	"sw_wsp_blk_loop:\n"
 	"mov eax, DWORD PTR [esp+8]\n"
+	"cmp eax, 1\n"
+	"je sw_wsp_blk1\n"
 	"cmp eax, 128\n"
 	"jle sw_wsp_blk_le128\n"
 	"mov eax, 128\n"
@@ -2412,6 +2483,7 @@ __asm__(
 	"mov DWORD PTR [_sw_world_surf_ctx+32], edx\n"
 	"mov eax, DWORD PTR [esp+28]\n"
 	"shl eax, 8\n"
+	"sw_wsp_paint_ready:\n"
 	"cmp DWORD PTR [esp+12], 0\n"
 	"jz sw_wsp_blk_mixed\n"
 	"mov ecx, DWORD PTR [esp+24]\n"
@@ -2553,6 +2625,68 @@ __asm__(
 	"sw_wsp_bail_w0:\n"
 	"mov DWORD PTR [_sw_wsp_ctx+108], 1\n"
 	"jmp sw_wsp_done\n"
+	"sw_wsp_blk1:\n"
+	"mov DWORD PTR [esp+4], 1\n"
+	"mov DWORD PTR [esp+56], 1\n"
+	"fild DWORD PTR [esp+0]\n"
+	"fmul DWORD PTR [_sw_wsp_ctx+52]\n"
+	"fadd DWORD PTR [esp+52]\n"
+	"fst DWORD PTR [esp+16]\n"
+	"mov eax, DWORD PTR [esp+16]\n"
+	"sub eax, 0x2B8CBCCC\n"
+	"cmp eax, 0x13F33CA6\n"
+	"ja sw_wsp_blk1_fallback\n"
+	"fld1\n"
+	"fdiv DWORD PTR [esp+16]\n"
+	"inc DWORD PTR [_sw_wsp_ctx+104]\n"
+	"mov eax, DWORD PTR [esp+0]\n"
+	"mov edi, DWORD PTR [_sw_wsp_ctx+0]\n"
+	"lea edi, [edi+eax*2]\n"
+	"mov esi, DWORD PTR [_sw_wsp_ctx+4]\n"
+	"lea esi, [esi+eax*4]\n"
+	"mov DWORD PTR [esp+8], 0\n"
+	"fxch st(1)\n"
+	"fmul DWORD PTR [_sw_depth_scale_f]\n"
+	"fistp DWORD PTR [esp+40]\n"
+	"fild DWORD PTR [esp+0]\n"
+	"fld st(0)\n"
+	"fmul DWORD PTR [_sw_wsp_ctx+44]\n"
+	"fadd DWORD PTR [esp+44]\n"
+	"fmul st(0), st(2)\n"
+	"fistp DWORD PTR [esp+24]\n"
+	"fmul DWORD PTR [_sw_wsp_ctx+48]\n"
+	"fadd DWORD PTR [esp+48]\n"
+	"fmulp st(1), st(0)\n"
+	"fistp DWORD PTR [esp+28]\n"
+	"mov ecx, DWORD PTR [_sw_wsp_ctx+68]\n"
+	"mov eax, DWORD PTR [esp+24]\n"
+	"cmp eax, 128\n"
+	"jge sw_wsp_b1_u0\n"
+	"mov eax, 128\n"
+	"sw_wsp_b1_u0:\n"
+	"cmp eax, ecx\n"
+	"jle sw_wsp_b1_u1\n"
+	"mov eax, ecx\n"
+	"sw_wsp_b1_u1:\n"
+	"mov ecx, DWORD PTR [_sw_wsp_ctx+76]\n"
+	"shl eax, cl\n"
+	"mov DWORD PTR [esp+24], eax\n"
+	"mov ecx, DWORD PTR [_sw_wsp_ctx+72]\n"
+	"mov eax, DWORD PTR [esp+28]\n"
+	"cmp eax, 128\n"
+	"jge sw_wsp_b1_v0\n"
+	"mov eax, 128\n"
+	"sw_wsp_b1_v0:\n"
+	"cmp eax, ecx\n"
+	"jle sw_wsp_b1_v1\n"
+	"mov eax, ecx\n"
+	"sw_wsp_b1_v1:\n"
+	"shl eax, 8\n"
+	"jmp sw_wsp_paint_ready\n"
+	"sw_wsp_blk1_fallback:\n"
+	"fstp st(0)\n"
+	"mov eax, 1\n"
+	"jmp sw_wsp_blk_le128\n"
 	"sw_wsp_next_row:\n"
 	"mov eax, DWORD PTR [_sw_wsp_ctx+80]\n"
 	"add DWORD PTR [_sw_wsp_ctx+0], eax\n"
@@ -2746,7 +2880,7 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 		sw_wsp_ctx.base_w = base_w0;
 		sw_wsp_ctx.guz_x = s_guz_x;
 		sw_wsp_ctx.gvz_x = s_gvz_x;
-		sw_wsp_ctx.gw_x = gradient_w_x;
+		sw_wsp_ctx.gw_x = flat_z_face ? 0.0f : gradient_w_x;
 		sw_wsp_ctx.guz_y = s_guz_y;
 		sw_wsp_ctx.gvz_y = s_gvz_y;
 		sw_wsp_ctx.gw_y = gradient_w_y;
@@ -5376,6 +5510,8 @@ static void draw_face(const sw_bsp_t *bsp, const int face_index, const vec3_t or
 			const float *pv = packet->verts;
 			int inside_count = 0;
 			byte oc_all = 0xFF;
+			sw_bsp_vcache_t *miss_vc[SW_MAX_FACE_VERTS];
+			int miss_count = 0;
 			for (int i = 0; i < edge_count; ++i, pv += 5)
 			{
 				const int vi = vidx[i];
@@ -5399,9 +5535,31 @@ static void draw_face(const sw_bsp_t *bsp, const int face_index, const vec3_t or
 					}
 					else
 					{
-						const float iz = 1.0f / vz;
-						const float sx = cx + vx * projection_x * iz;
-						const float sy = cy - vy * projection_y * iz;
+						miss_vc[miss_count++] = vc;
+						continue;
+					}
+				}
+				const byte oc = vc->outcode;
+				oc_all &= oc;
+				if ((oc & 16) == 0)
+					++inside_count;
+			}
+			if (miss_count > 0)
+			{
+				if (miss_count >= 2 && miss_count <= 8)
+				{
+					float zp[8];
+					zp[0] = miss_vc[0]->vz;
+					for (int m = 1; m < miss_count; ++m)
+						zp[m] = zp[m - 1] * miss_vc[m]->vz;
+					float inv_acc = 1.0f / zp[miss_count - 1];
+					for (int m = miss_count - 1; m >= 0; --m)
+					{
+						sw_bsp_vcache_t *vc = miss_vc[m];
+						const float iz = (m > 0) ? (zp[m - 1] * inv_acc) : inv_acc;
+						inv_acc *= vc->vz;
+						const float sx = cx + vc->vx * projection_x * iz;
+						const float sy = cy - vc->vy * projection_y * iz;
 						vc->inv_z = iz;
 						vc->sx = sx;
 						vc->sy = sy;
@@ -5411,12 +5569,30 @@ static void draw_face(const sw_bsp_t *bsp, const int face_index, const vec3_t or
 						if (sy < 0.0f) oc |= 4;
 						else if (sy >= fh) oc |= 8;
 						vc->outcode = oc;
+						oc_all &= oc;
 					}
 				}
-				const byte oc = vc->outcode;
-				oc_all &= oc;
-				if ((oc & 16) == 0)
-					++inside_count;
+				else
+				{
+					for (int m = 0; m < miss_count; ++m)
+					{
+						sw_bsp_vcache_t *vc = miss_vc[m];
+						const float iz = 1.0f / vc->vz;
+						const float sx = cx + vc->vx * projection_x * iz;
+						const float sy = cy - vc->vy * projection_y * iz;
+						vc->inv_z = iz;
+						vc->sx = sx;
+						vc->sy = sy;
+						byte oc = 0;
+						if (sx < 0.0f) oc |= 1;
+						else if (sx >= fw) oc |= 2;
+						if (sy < 0.0f) oc |= 4;
+						else if (sy >= fh) oc |= 8;
+						vc->outcode = oc;
+						oc_all &= oc;
+					}
+				}
+				inside_count += miss_count;
 			}
 			if (inside_count == 0 || (oc_all & 15) != 0)
 				return;
