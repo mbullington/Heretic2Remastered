@@ -2871,23 +2871,23 @@ typedef struct sw_wtrans_ctx_s {
 } sw_wtrans_ctx_t;
 
 sw_wtrans_ctx_t sw_wtrans_ctx;
-uint32_t sw_trans_m8_tab[256];
-uint32_t sw_trans_dst32_33[65536];
-uint32_t sw_trans_dst32_66[65536];
-static qboolean sw_trans_dst32_33_ready;
-static qboolean sw_trans_dst32_66_ready;
+uint16_t sw_trans_m8_tab16[256];
+uint16_t sw_trans_dst16_33[65536];
+uint16_t sw_trans_dst16_66[65536];
+static qboolean sw_trans_dst16_33_ready;
+static qboolean sw_trans_dst16_66_ready;
 static const sw_image_t *sw_trans_m8_img;
-static int sw_trans_m8_ws;
+static int sw_trans_m8_sa;
 static qboolean sw_trans_m8_has_zero;
 
-static void sw_trans_build_dst32(uint32_t *tab, const unsigned w_dst)
+static void sw_trans_build_dst16(uint16_t *tab, const unsigned dw)
 {
 	for (unsigned d = 0; d < 65536u; ++d)
 	{
-		const unsigned r5 = (d >> 11) & 31u;
-		const unsigned g6 = (d >> 5) & 63u;
-		const unsigned b5 = d & 31u;
-		tab[d] = ((g6 * w_dst) << 21) | ((r5 * w_dst) << 11) | (b5 * w_dst);
+		const unsigned r5 = (((d >> 11) & 31u) * dw + 64u) / 255u;
+		const unsigned g6 = (((d >> 5) & 63u) * dw + 64u) / 255u;
+		const unsigned b5 = ((d & 31u) * dw + 64u) / 255u;
+		tab[d] = (uint16_t)((r5 << 11) | (g6 << 5) | b5);
 	}
 }
 
@@ -2923,16 +2923,11 @@ __asm__(
 	"add eax, edx\n"
 	"mov edx, DWORD PTR [_sw_wtrans_ctx+8]\n"
 	"movzx eax, BYTE PTR [edx+eax]\n"
-	"mov edx, DWORD PTR [_sw_trans_m8_tab+eax*4]\n"
-	"test edx, edx\n"
-	"jz \\pfx\\()_step1\n"
-	"movzx eax, WORD PTR [edi]\n"
-	"add edx, DWORD PTR [\\dst_sym+eax*4]\n"
-	"shr edx, 5\n"
-	"and edx, 0x07e0f81f\n"
-	"mov eax, edx\n"
-	"shr eax, 16\n"
-	"or eax, edx\n"
+	"movzx eax, WORD PTR [_sw_trans_m8_tab16+eax*2]\n"
+	"cmp eax, 0xffff\n"
+	"je \\pfx\\()_step1\n"
+	"movzx edx, WORD PTR [edi]\n"
+	"add ax, WORD PTR [\\dst_sym+edx*2]\n"
 	"mov WORD PTR [edi], ax\n"
 	"\\pfx\\()_step1:\n"
 	"add ebx, DWORD PTR [_sw_wtrans_ctx+36]\n"
@@ -2974,6 +2969,19 @@ __asm__(
 	"pop ebp\n"
 	"ret\n"
 	".endm\n"
+	".macro SW_WTRANS_M8_128_PX128_STEP dst_sym, off, ctx_sym, iu_off, it_off\n"
+	"mov eax, ecx\n"
+	"shr eax, 25\n"
+	"shld eax, ebx, 7\n"
+	"mov edx, DWORD PTR [\\ctx_sym+8]\n"
+	"movzx eax, BYTE PTR [edx+eax]\n"
+	"movzx edx, WORD PTR [edi+\\off]\n"
+	"movzx eax, WORD PTR [_sw_trans_m8_tab16+eax*2]\n"
+	"add ax, WORD PTR [\\dst_sym+edx*2]\n"
+	"mov WORD PTR [edi+\\off], ax\n"
+	"add ebx, DWORD PTR [\\ctx_sym+\\iu_off]\n"
+	"add ecx, DWORD PTR [\\ctx_sym+\\it_off]\n"
+	".endm\n"
 	".macro SW_WTRANS_M8_128_KERNEL sym, dst_sym, pfx\n"
 	".p2align 4\n"
 	".globl \\sym\n"
@@ -2987,25 +2995,37 @@ __asm__(
 	"mov ebx, DWORD PTR [_sw_wtrans_ctx+28]\n"
 	"mov ecx, DWORD PTR [_sw_wtrans_ctx+32]\n"
 	"mov ebp, DWORD PTR [_sw_wtrans_ctx+44]\n"
+	"\\pfx\\()_px4_chk:\n"
+	"cmp DWORD PTR [_sw_wtrans_ctx+24], 4\n"
+	"jl \\pfx\\()_tail_chk\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"ja \\pfx\\()_rej_enter\n"
+	"mov edx, DWORD PTR [_sw_wtrans_ctx+48]\n"
+	"lea eax, [ebp+edx]\n"
+	"cmp DWORD PTR [esi+4], eax\n"
+	"ja \\pfx\\()_px1\n"
+	"add eax, edx\n"
+	"cmp DWORD PTR [esi+8], eax\n"
+	"ja \\pfx\\()_px1\n"
+	"add eax, edx\n"
+	"cmp DWORD PTR [esi+12], eax\n"
+	"ja \\pfx\\()_px1\n"
+	"add eax, edx\n"
+	"mov ebp, eax\n"
+	"SW_WTRANS_M8_128_PX128_STEP \\dst_sym, 0, _sw_wtrans_ctx, 36, 40\n"
+	"SW_WTRANS_M8_128_PX128_STEP \\dst_sym, 2, _sw_wtrans_ctx, 36, 40\n"
+	"SW_WTRANS_M8_128_PX128_STEP \\dst_sym, 4, _sw_wtrans_ctx, 36, 40\n"
+	"SW_WTRANS_M8_128_PX128_STEP \\dst_sym, 6, _sw_wtrans_ctx, 36, 40\n"
+	"add edi, 8\n"
+	"add esi, 16\n"
+	"sub DWORD PTR [_sw_wtrans_ctx+24], 4\n"
+	"jnz \\pfx\\()_px4_chk\n"
+	"jmp \\pfx\\()_done\n"
+	"\\pfx\\()_tail_chk:\n"
 	"cmp DWORD PTR [esi], ebp\n"
 	"ja \\pfx\\()_rej_enter\n"
 	"\\pfx\\()_px1:\n"
-	"mov eax, ecx\n"
-	"shr eax, 25\n"
-	"shld eax, ebx, 7\n"
-	"mov edx, DWORD PTR [_sw_wtrans_ctx+8]\n"
-	"movzx eax, BYTE PTR [edx+eax]\n"
-	"mov edx, DWORD PTR [_sw_trans_m8_tab+eax*4]\n"
-	"movzx eax, WORD PTR [edi]\n"
-	"add edx, DWORD PTR [\\dst_sym+eax*4]\n"
-	"shr edx, 5\n"
-	"and edx, 0x07e0f81f\n"
-	"mov eax, edx\n"
-	"shr eax, 16\n"
-	"or eax, edx\n"
-	"mov WORD PTR [edi], ax\n"
-	"add ebx, DWORD PTR [_sw_wtrans_ctx+36]\n"
-	"add ecx, DWORD PTR [_sw_wtrans_ctx+40]\n"
+	"SW_WTRANS_M8_128_PX128_STEP \\dst_sym, 0, _sw_wtrans_ctx, 36, 40\n"
 	"add ebp, DWORD PTR [_sw_wtrans_ctx+48]\n"
 	"add edi, 2\n"
 	"add esi, 4\n"
@@ -3033,7 +3053,7 @@ __asm__(
 	"add ebx, edx\n"
 	"imul eax, DWORD PTR [_sw_wtrans_ctx+40]\n"
 	"add ecx, eax\n"
-	"jmp \\pfx\\()_px1\n"
+	"jmp \\pfx\\()_px4_chk\n"
 	"\\pfx\\()_rej_done:\n"
 	"add esp, 4\n"
 	"\\pfx\\()_done:\n"
@@ -3043,10 +3063,187 @@ __asm__(
 	"pop ebp\n"
 	"ret\n"
 	".endm\n"
-	"SW_WTRANS_M8_KERNEL _sw_world_paint_trans_m8_33_pmmx, _sw_trans_dst32_33, sw_wtm833\n"
-	"SW_WTRANS_M8_KERNEL _sw_world_paint_trans_m8_66_pmmx, _sw_trans_dst32_66, sw_wtm866\n"
-	"SW_WTRANS_M8_128_KERNEL _sw_world_paint_trans_m8_128_33_pmmx, _sw_trans_dst32_33, sw_wtm812833\n"
-	"SW_WTRANS_M8_128_KERNEL _sw_world_paint_trans_m8_128_66_pmmx, _sw_trans_dst32_66, sw_wtm812866\n"
+	"SW_WTRANS_M8_KERNEL _sw_world_paint_trans_m8_33_pmmx, _sw_trans_dst16_33, sw_wtm833\n"
+	"SW_WTRANS_M8_KERNEL _sw_world_paint_trans_m8_66_pmmx, _sw_trans_dst16_66, sw_wtm866\n"
+	"SW_WTRANS_M8_128_KERNEL _sw_world_paint_trans_m8_128_33_pmmx, _sw_trans_dst16_33, sw_wtm812833\n"
+	"SW_WTRANS_M8_128_KERNEL _sw_world_paint_trans_m8_128_66_pmmx, _sw_trans_dst16_66, sw_wtm812866\n"
+	".att_syntax prefix\n");
+
+typedef struct sw_wtrans_phase_ctx_s {
+	uint16_t *fb_row;      /*  0 */
+	const uint32_t *zb_row;/*  4 */
+	const byte *src8;      /*  8 */
+	int rows;              /* 12 */
+	int left_ix;           /* 16 */
+	int right_ix;          /* 20 */
+	int left_istep;        /* 24 */
+	int right_istep;       /* 28 */
+	int x_ref;             /* 32 */
+	int iu_ref;            /* 36 */
+	int it_ref;            /* 40 */
+	int iu_dx;             /* 44 */
+	int it_dx;             /* 48 */
+	int iu_dy;             /* 52 */
+	int it_dy;             /* 56 */
+	uint32_t ikey_ref;     /* 60 */
+	int ikey_dx;           /* 64 */
+	int ikey_dy;           /* 68 */
+	int fb_stride;         /* 72 */
+	int zb_stride;         /* 76 */
+	int sw_width_m1;       /* 80 */
+	unsigned px_total;     /* 84 */
+	unsigned blk_total;    /* 88 */
+} sw_wtrans_phase_ctx_t;
+
+sw_wtrans_phase_ctx_t sw_wtp_ctx;
+extern void sw_world_phase_trans_m8_128_33_pmmx(void);
+extern void sw_world_phase_trans_m8_128_66_pmmx(void);
+
+__asm__(
+	".intel_syntax noprefix\n"
+	".macro SW_WTRANS_PHASE_128_KERNEL sym, dst_sym, pfx\n"
+	".p2align 4\n"
+	".globl \\sym\n"
+	"\\sym:\n"
+	"push ebp\n"
+	"push ebx\n"
+	"push esi\n"
+	"push edi\n"
+	"sub esp, 4\n"
+	"\\pfx\\()_row:\n"
+	"mov eax, DWORD PTR [_sw_wtp_ctx+16]\n"
+	"mov edx, DWORD PTR [_sw_wtp_ctx+20]\n"
+	"mov ebx, eax\n"
+	"add ebx, DWORD PTR [_sw_wtp_ctx+24]\n"
+	"mov DWORD PTR [_sw_wtp_ctx+16], ebx\n"
+	"mov ebx, edx\n"
+	"add ebx, DWORD PTR [_sw_wtp_ctx+28]\n"
+	"mov DWORD PTR [_sw_wtp_ctx+20], ebx\n"
+	"cmp eax, edx\n"
+	"jle \\pfx\\()_ord\n"
+	"xchg eax, edx\n"
+	"\\pfx\\()_ord:\n"
+	"add eax, 0x7fff\n"
+	"sar eax, 16\n"
+	"add edx, 0x7fff\n"
+	"sar edx, 16\n"
+	"dec edx\n"
+	"test edx, edx\n"
+	"js \\pfx\\()_next\n"
+	"mov ecx, DWORD PTR [_sw_wtp_ctx+80]\n"
+	"cmp eax, ecx\n"
+	"jg \\pfx\\()_next\n"
+	"test eax, eax\n"
+	"jns \\pfx\\()_xa0\n"
+	"xor eax, eax\n"
+	"\\pfx\\()_xa0:\n"
+	"cmp edx, ecx\n"
+	"jle \\pfx\\()_xb0\n"
+	"mov edx, ecx\n"
+	"\\pfx\\()_xb0:\n"
+	"sub edx, eax\n"
+	"inc edx\n"
+	"jle \\pfx\\()_next\n"
+	"mov DWORD PTR [esp+0], edx\n"
+	"add DWORD PTR [_sw_wtp_ctx+84], edx\n"
+	"inc DWORD PTR [_sw_wtp_ctx+88]\n"
+	"mov edi, DWORD PTR [_sw_wtp_ctx+0]\n"
+	"lea edi, [edi+eax*2]\n"
+	"mov esi, DWORD PTR [_sw_wtp_ctx+4]\n"
+	"lea esi, [esi+eax*4]\n"
+	"sub eax, DWORD PTR [_sw_wtp_ctx+32]\n"
+	"mov ebx, eax\n"
+	"imul ebx, DWORD PTR [_sw_wtp_ctx+44]\n"
+	"add ebx, DWORD PTR [_sw_wtp_ctx+36]\n"
+	"mov ecx, eax\n"
+	"imul ecx, DWORD PTR [_sw_wtp_ctx+48]\n"
+	"add ecx, DWORD PTR [_sw_wtp_ctx+40]\n"
+	"imul eax, DWORD PTR [_sw_wtp_ctx+64]\n"
+	"add eax, DWORD PTR [_sw_wtp_ctx+60]\n"
+	"mov ebp, eax\n"
+	"\\pfx\\()_px4_chk:\n"
+	"cmp DWORD PTR [esp+0], 4\n"
+	"jl \\pfx\\()_tail_chk\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"ja \\pfx\\()_rej_enter\n"
+	"mov edx, DWORD PTR [_sw_wtp_ctx+64]\n"
+	"lea eax, [ebp+edx]\n"
+	"cmp DWORD PTR [esi+4], eax\n"
+	"ja \\pfx\\()_px1\n"
+	"add eax, edx\n"
+	"cmp DWORD PTR [esi+8], eax\n"
+	"ja \\pfx\\()_px1\n"
+	"add eax, edx\n"
+	"cmp DWORD PTR [esi+12], eax\n"
+	"ja \\pfx\\()_px1\n"
+	"add eax, edx\n"
+	"mov ebp, eax\n"
+	"SW_WTRANS_M8_128_PX128_STEP \\dst_sym, 0, _sw_wtp_ctx, 44, 48\n"
+	"SW_WTRANS_M8_128_PX128_STEP \\dst_sym, 2, _sw_wtp_ctx, 44, 48\n"
+	"SW_WTRANS_M8_128_PX128_STEP \\dst_sym, 4, _sw_wtp_ctx, 44, 48\n"
+	"SW_WTRANS_M8_128_PX128_STEP \\dst_sym, 6, _sw_wtp_ctx, 44, 48\n"
+	"add edi, 8\n"
+	"add esi, 16\n"
+	"sub DWORD PTR [esp+0], 4\n"
+	"jnz \\pfx\\()_px4_chk\n"
+	"jmp \\pfx\\()_next\n"
+	"\\pfx\\()_tail_chk:\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"ja \\pfx\\()_rej_enter\n"
+	"\\pfx\\()_px1:\n"
+	"SW_WTRANS_M8_128_PX128_STEP \\dst_sym, 0, _sw_wtp_ctx, 44, 48\n"
+	"add ebp, DWORD PTR [_sw_wtp_ctx+64]\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec DWORD PTR [esp+0]\n"
+	"jz \\pfx\\()_next\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"jbe \\pfx\\()_px1\n"
+	"\\pfx\\()_rej_enter:\n"
+	"mov eax, DWORD PTR [_sw_wtp_ctx+64]\n"
+	"mov edx, DWORD PTR [esp+0]\n"
+	"push edx\n"
+	"\\pfx\\()_rej_loop:\n"
+	"add ebp, eax\n"
+	"add esi, 4\n"
+	"dec edx\n"
+	"jz \\pfx\\()_rej_done\n"
+	"cmp DWORD PTR [esi], ebp\n"
+	"ja \\pfx\\()_rej_loop\n"
+	"pop eax\n"
+	"sub eax, edx\n"
+	"mov DWORD PTR [esp+0], edx\n"
+	"lea edi, [edi+eax*2]\n"
+	"mov edx, eax\n"
+	"imul edx, DWORD PTR [_sw_wtp_ctx+44]\n"
+	"add ebx, edx\n"
+	"imul eax, DWORD PTR [_sw_wtp_ctx+48]\n"
+	"add ecx, eax\n"
+	"jmp \\pfx\\()_px4_chk\n"
+	"\\pfx\\()_rej_done:\n"
+	"add esp, 4\n"
+	"\\pfx\\()_next:\n"
+	"mov eax, DWORD PTR [_sw_wtp_ctx+72]\n"
+	"add DWORD PTR [_sw_wtp_ctx+0], eax\n"
+	"mov eax, DWORD PTR [_sw_wtp_ctx+76]\n"
+	"add DWORD PTR [_sw_wtp_ctx+4], eax\n"
+	"mov eax, DWORD PTR [_sw_wtp_ctx+52]\n"
+	"add DWORD PTR [_sw_wtp_ctx+36], eax\n"
+	"mov eax, DWORD PTR [_sw_wtp_ctx+56]\n"
+	"add DWORD PTR [_sw_wtp_ctx+40], eax\n"
+	"mov eax, DWORD PTR [_sw_wtp_ctx+68]\n"
+	"add DWORD PTR [_sw_wtp_ctx+60], eax\n"
+	"dec DWORD PTR [_sw_wtp_ctx+12]\n"
+	"jnz \\pfx\\()_row\n"
+	"add esp, 4\n"
+	"pop edi\n"
+	"pop esi\n"
+	"pop ebx\n"
+	"pop ebp\n"
+	"ret\n"
+	".endm\n"
+	"SW_WTRANS_PHASE_128_KERNEL _sw_world_phase_trans_m8_128_33_pmmx, _sw_trans_dst16_33, sw_wtp12833\n"
+	"SW_WTRANS_PHASE_128_KERNEL _sw_world_phase_trans_m8_128_66_pmmx, _sw_trans_dst16_66, sw_wtp12866\n"
 	".att_syntax prefix\n");
 
 static __attribute__((noinline)) void draw_face_spans_trans_fb(const screen_vertex_t *verts, const int n,
@@ -3063,39 +3260,42 @@ static __attribute__((noinline)) void draw_face_spans_trans_fb(const screen_vert
 	if (w_src <= 0 || w_src >= 32)
 		return;
 	const int w_dst = 32 - w_src;
-	const qboolean is_33 = (w_dst == 22);
-	const qboolean is_66 = (w_dst == 11);
-	if (is_33 && !sw_trans_dst32_33_ready)
+	const qboolean is_33 = (sa_base == 83);
+	const qboolean is_66 = (sa_base == 168);
+	if (is_33 && !sw_trans_dst16_33_ready)
 	{
-		sw_trans_build_dst32(sw_trans_dst32_33, 22u);
-		sw_trans_dst32_33_ready = true;
+		sw_trans_build_dst16(sw_trans_dst16_33, 255u - 83u);
+		sw_trans_dst16_33_ready = true;
 	}
-	else if (is_66 && !sw_trans_dst32_66_ready)
+	else if (is_66 && !sw_trans_dst16_66_ready)
 	{
-		sw_trans_build_dst32(sw_trans_dst32_66, 11u);
-		sw_trans_dst32_66_ready = true;
+		sw_trans_build_dst16(sw_trans_dst16_66, 255u - 168u);
+		sw_trans_dst16_66_ready = true;
 	}
 	const qboolean use_m8_asm = image->src8 != NULL && (is_33 || is_66);
-	if (use_m8_asm && (sw_trans_m8_img != image || sw_trans_m8_ws != w_src))
+	if (use_m8_asm && (sw_trans_m8_img != image || sw_trans_m8_sa != sa_base))
 	{
 		const uint16_t *const pal = image->pal565;
+		const unsigned sa = (unsigned)sa_base;
 		qboolean has_zero = false;
 		for (int i = 0; i < 256; ++i)
 		{
 			const uint16_t t = pal[i];
 			if (t == 0)
 			{
-				sw_trans_m8_tab[i] = 0;
+				sw_trans_m8_tab16[i] = 0xFFFFu;
 				has_zero = true;
 			}
 			else
-				sw_trans_m8_tab[i] =
-					(((uint32_t)((t >> 5) & 63u) * (uint32_t)w_src) << 21) |
-					(((uint32_t)((t >> 11) & 31u) * (uint32_t)w_src) << 11) |
-					((uint32_t)(t & 31u) * (uint32_t)w_src);
+			{
+				const unsigned r5 = (((t >> 11) & 31u) * sa + 64u) / 255u;
+				const unsigned g6 = (((t >> 5) & 63u) * sa + 64u) / 255u;
+				const unsigned b5 = ((t & 31u) * sa + 64u) / 255u;
+				sw_trans_m8_tab16[i] = (uint16_t)((r5 << 11) | (g6 << 5) | b5);
+			}
 		}
 		sw_trans_m8_img = image;
-		sw_trans_m8_ws = w_src;
+		sw_trans_m8_sa = sa_base;
 		sw_trans_m8_has_zero = has_zero;
 	}
 	const qboolean use_m8_128 = use_m8_asm && !sw_trans_m8_has_zero &&
@@ -3117,7 +3317,6 @@ static __attribute__((noinline)) void draw_face_spans_trans_fb(const screen_vert
 	const float s_gvz_x = gradient_vz_x * 65536.0f;
 	const float s_gvz_y = gradient_vz_y * 65536.0f;
 	const qboolean flat_z_face = fabsf(gradient_w_x) < 1e-7f;
-	const uint32_t *const dst32_tab = is_33 ? sw_trans_dst32_33 : (is_66 ? sw_trans_dst32_66 : NULL);
 
 	int left_prev = top, left_cur = top;
 	int right_prev = top, right_cur = top;
@@ -3163,6 +3362,71 @@ static __attribute__((noinline)) void draw_face_spans_trans_fb(const screen_vert
 			phase_last = min(phase_last, sw_ceil_int(verts[right_cur].y - 0.5f) - 1);
 		if (phase_last < y)
 			phase_last = y;
+		if (edges_fixed && use_m8_128 && phase_last > y)
+		{
+			const int rows = phase_last - y + 1;
+			const int rm1 = rows - 1;
+			const int l_bot = left_ix + left_istep * rm1;
+			const int r_bot = right_ix + right_istep * rm1;
+			const int xa_t = ClampI(((left_ix < right_ix ? left_ix : right_ix) + 0x7FFF) >> 16, 0, sw_width - 1);
+			const int xb_t = ClampI((((left_ix > right_ix ? left_ix : right_ix) + 0x7FFF) >> 16) - 1, 0, sw_width - 1);
+			const int xa_b = ClampI(((l_bot < r_bot ? l_bot : r_bot) + 0x7FFF) >> 16, 0, sw_width - 1);
+			const int xb_b = ClampI((((l_bot > r_bot ? l_bot : r_bot) + 0x7FFF) >> 16) - 1, 0, sw_width - 1);
+			const float yt_c = (float)y + 0.5f - v0->y;
+			const float yb_c = (float)phase_last + 0.5f - v0->y;
+			const float w_tl = v0->inverse_z + gradient_w_x * ((float)xa_t + 0.5f - v0->x) + gradient_w_y * yt_c;
+			const float w_tr = v0->inverse_z + gradient_w_x * ((float)xb_t + 0.5f - v0->x) + gradient_w_y * yt_c;
+			const float w_bl = v0->inverse_z + gradient_w_x * ((float)xa_b + 0.5f - v0->x) + gradient_w_y * yb_c;
+			const float w_br = v0->inverse_z + gradient_w_x * ((float)xb_b + 0.5f - v0->x) + gradient_w_y * yb_c;
+			const float w_min = min(min(w_tl, w_tr), min(w_bl, w_br));
+			const float w_max = max(max(w_tl, w_tr), max(w_bl, w_br));
+			if (w_min > 1e-6f && (w_max - w_min) <= 0.025f * w_min)
+			{
+				const float xc0 = (float)xa_t + 0.5f - v0->x;
+				const float iz0 = 1.0f / w_tl;
+				const float u0_p = (s_v0_uz + s_guz_x * xc0 + s_guz_y * yt_c) * iz0;
+				const float v0_p = (s_v0_vz + s_gvz_x * xc0 + s_gvz_y * yt_c) * iz0;
+				const float du_xf = (s_guz_x - u0_p * gradient_w_x) * iz0;
+				const float dv_xf = (s_gvz_x - v0_p * gradient_w_x) * iz0;
+				const float du_yf = (s_guz_y - u0_p * gradient_w_y) * iz0;
+				const float dv_yf = (s_gvz_y - v0_p * gradient_w_y) * iz0;
+				sw_wtp_ctx.fb_row = sw_color + (size_t)y * (size_t)sw_width;
+				sw_wtp_ctx.zb_row = sw_depth + (size_t)y * (size_t)sw_width;
+				sw_wtp_ctx.src8 = image->src8;
+				sw_wtp_ctx.rows = rows;
+				sw_wtp_ctx.left_ix = left_ix;
+				sw_wtp_ctx.right_ix = right_ix;
+				sw_wtp_ctx.left_istep = left_istep;
+				sw_wtp_ctx.right_istep = right_istep;
+				sw_wtp_ctx.x_ref = xa_t;
+				sw_wtp_ctx.iu_ref = (int)((uint32_t)sw_lrint(u0_p) << 9);
+				sw_wtp_ctx.it_ref = (int)((uint32_t)sw_lrint(v0_p) << 9);
+				sw_wtp_ctx.iu_dx = (int)((uint32_t)sw_lrint(du_xf) << 9);
+				sw_wtp_ctx.it_dx = (int)((uint32_t)sw_lrint(dv_xf) << 9);
+				sw_wtp_ctx.iu_dy = (int)((uint32_t)sw_lrint(du_yf) << 9);
+				sw_wtp_ctx.it_dy = (int)((uint32_t)sw_lrint(dv_yf) << 9);
+				sw_wtp_ctx.ikey_ref = sw_depth_key(w_tl);
+				sw_wtp_ctx.ikey_dx = face_ikey_step;
+				sw_wtp_ctx.ikey_dy = sw_lrint(gradient_w_y * SW_DEPTH_SCALE);
+				sw_wtp_ctx.fb_stride = sw_width * 2;
+				sw_wtp_ctx.zb_stride = sw_width * 4;
+				sw_wtp_ctx.sw_width_m1 = sw_width - 1;
+				sw_wtp_ctx.px_total = 0;
+				sw_wtp_ctx.blk_total = 0;
+				if (is_33)
+					sw_world_phase_trans_m8_128_33_pmmx();
+				else
+					sw_world_phase_trans_m8_128_66_pmmx();
+				left_ix = sw_wtp_ctx.left_ix;
+				right_ix = sw_wtp_ctx.right_ix;
+				sw_stats.bench_world_spans += (unsigned)rows;
+				sw_stats.bench_world_blocks += sw_wtp_ctx.blk_total;
+				sw_stats.bench_pixels_world += sw_wtp_ctx.px_total;
+				sw_stats.bench_walked_world += sw_wtp_ctx.px_total;
+				y = phase_last + 1;
+				goto trans_phase_advance;
+			}
+		}
 		for (; y <= phase_last; ++y)
 		{
 			++sw_stats.bench_world_spans;
@@ -3200,6 +3464,28 @@ static __attribute__((noinline)) void draw_face_spans_trans_fb(const screen_vert
 			float iz0 = 1.0f / w;
 			float u0 = uz * iz0;
 			float v0b = vz * iz0;
+			if (use_m8_128 && (flat_z_face || fabsf(gradient_w_x * (float)remaining) <= 0.015f * w))
+			{
+				++sw_stats.bench_world_blocks;
+				const int iu = sw_lrint(u0);
+				const int it = sw_lrint(v0b);
+				const int iu_step = sw_lrint((s_guz_x - u0 * gradient_w_x) * iz0);
+				const int it_step = sw_lrint((s_gvz_x - v0b * gradient_w_x) * iz0);
+				sw_wtrans_ctx.fb = fb_row + x;
+				sw_wtrans_ctx.zb = zb_row + x;
+				sw_wtrans_ctx.count = remaining;
+				sw_wtrans_ctx.iu = (int)((uint32_t)iu << 9);
+				sw_wtrans_ctx.it = (int)((uint32_t)it << 9);
+				sw_wtrans_ctx.iu_step = (int)((uint32_t)iu_step << 9);
+				sw_wtrans_ctx.it_step = (int)((uint32_t)it_step << 9);
+				sw_wtrans_ctx.ikey = sw_depth_key(w);
+				if (is_33)
+					sw_world_paint_trans_m8_128_33_pmmx();
+				else
+					sw_world_paint_trans_m8_128_66_pmmx();
+				sw_stats.bench_pixels_world += (unsigned)remaining;
+				continue;
+			}
 			while (remaining > 0)
 			{
 				++sw_stats.bench_world_blocks;
@@ -3280,8 +3566,7 @@ static __attribute__((noinline)) void draw_face_spans_trans_fb(const screen_vert
 							{
 								const uint32_t tp = ((uint32_t)t | ((uint32_t)t << 16)) & 0x07E0F81Fu;
 								const uint32_t dst = fb_row[x + i];
-								const uint32_t dp = dst32_tab != NULL ? dst32_tab[dst] :
-									(((dst | (dst << 16)) & 0x07E0F81Fu) * wd);
+								const uint32_t dp = ((dst | (dst << 16)) & 0x07E0F81Fu) * wd;
 								const uint32_t s = ((tp * ws + dp) >> 5) & 0x07E0F81Fu;
 								fb_row[x + i] = (uint16_t)(s | (s >> 16));
 							}
@@ -3305,6 +3590,7 @@ static __attribute__((noinline)) void draw_face_spans_trans_fb(const screen_vert
 					break;
 			}
 		}
+trans_phase_advance:
 		if (y > scan_last)
 			break;
 		qboolean left_changed = false, right_changed = false;
