@@ -6980,6 +6980,211 @@ typedef struct sw_line_vtx_s {
 	float x, y, iz, u, v;
 } sw_line_vtx_t;
 
+typedef struct {
+	uint16_t *fb_row;      /*  0 */
+	const uint32_t *zb_row;/*  4 */
+	int rows;              /*  8 */
+	int left_ix;           /* 12 */
+	int left_istep;        /* 16 */
+	int right_ix;          /* 20 */
+	int right_istep;       /* 24 */
+	int x_ref;             /* 28 */
+	int iu_ref;            /* 32 */
+	int it_ref;            /* 36 */
+	int du;                /* 40 */
+	int dt;                /* 44 */
+	int du_y;              /* 48 */
+	int dt_y;              /* 52 */
+	uint32_t ikey_ref;     /* 56 */
+	int ikey_dx;           /* 60 */
+	int ikey_dy;           /* 64 */
+	const uint16_t *tex;   /* 68 */
+	int iw;                /* 72 */
+	int iwm1;              /* 76 */
+	int ihm1;              /* 80 */
+	const uint16_t *rhi;   /* 84 */
+	const uint16_t *gmid;  /* 88 */
+	const byte *blut;      /* 92 */
+	int fb_stride;         /* 96 */
+	int zb_stride;         /*100 */
+	int width_m1;          /*104 */
+	unsigned px_acc;       /*108 */
+	unsigned blk_acc;      /*112 */
+} sw_line_phase_ctx_t;
+
+typedef char sw_lp_ctx_size_check[sizeof(sw_line_phase_ctx_t) == 116 ? 1 : -1];
+typedef char sw_lp_ctx_tex_check[offsetof(sw_line_phase_ctx_t, tex) == 68 ? 1 : -1];
+typedef char sw_lp_ctx_px_check[offsetof(sw_line_phase_ctx_t, px_acc) == 108 ? 1 : -1];
+
+static sw_line_phase_ctx_t sw_lp_ctx;
+extern void sw_line_phase_add_pmmx(void);
+
+__asm__(
+	".intel_syntax noprefix\n"
+	".p2align 4\n"
+	".globl _sw_line_phase_add_pmmx\n"
+	"_sw_line_phase_add_pmmx:\n"
+	"push ebp\n"
+	"push ebx\n"
+	"push esi\n"
+	"push edi\n"
+	"sub esp, 12\n"
+	"sw_lpa_row:\n"
+	"mov eax, DWORD PTR [_sw_lp_ctx+12]\n"
+	"mov edx, DWORD PTR [_sw_lp_ctx+20]\n"
+	"mov ecx, eax\n"
+	"add ecx, DWORD PTR [_sw_lp_ctx+16]\n"
+	"mov DWORD PTR [_sw_lp_ctx+12], ecx\n"
+	"mov ecx, edx\n"
+	"add ecx, DWORD PTR [_sw_lp_ctx+24]\n"
+	"mov DWORD PTR [_sw_lp_ctx+20], ecx\n"
+	"cmp eax, edx\n"
+	"jle sw_lpa_ordered\n"
+	"xchg eax, edx\n"
+	"sw_lpa_ordered:\n"
+	"add eax, 0x7FFF\n"
+	"sar eax, 16\n"
+	"test eax, eax\n"
+	"jns sw_lpa_xa_ge0\n"
+	"xor eax, eax\n"
+	"sw_lpa_xa_ge0:\n"
+	"mov ecx, DWORD PTR [_sw_lp_ctx+104]\n"
+	"cmp eax, ecx\n"
+	"jle sw_lpa_xa_ok\n"
+	"mov eax, ecx\n"
+	"sw_lpa_xa_ok:\n"
+	"add edx, 0x7FFF\n"
+	"sar edx, 16\n"
+	"dec edx\n"
+	"test edx, edx\n"
+	"jns sw_lpa_xb_ge0\n"
+	"xor edx, edx\n"
+	"sw_lpa_xb_ge0:\n"
+	"cmp edx, ecx\n"
+	"jle sw_lpa_xb_ok\n"
+	"mov edx, ecx\n"
+	"sw_lpa_xb_ok:\n"
+	"sub edx, eax\n"
+	"jl sw_lpa_next_row\n"
+	"inc edx\n"
+	"mov DWORD PTR [esp+0], edx\n"          /* rem = span_len */
+	"inc DWORD PTR [_sw_lp_ctx+112]\n"      /* blk_acc++ */
+	"add DWORD PTR [_sw_lp_ctx+108], edx\n" /* px_acc += span_len */
+	"mov edi, DWORD PTR [_sw_lp_ctx+0]\n"
+	"lea edi, [edi+eax*2]\n"                /* fb = fb_row + xa */
+	"mov esi, DWORD PTR [_sw_lp_ctx+4]\n"
+	"lea esi, [esi+eax*4]\n"                /* zb = zb_row + xa */
+	"sub eax, DWORD PTR [_sw_lp_ctx+28]\n"  /* dx = xa - x_ref */
+	"mov ecx, DWORD PTR [_sw_lp_ctx+32]\n"  /* iu_ref */
+	"mov ebx, DWORD PTR [_sw_lp_ctx+36]\n"  /* it_ref */
+	"mov ebp, DWORD PTR [_sw_lp_ctx+56]\n"  /* ikey_ref */
+	"test eax, eax\n"
+	"jz sw_lpa_dx0\n"
+	"mov edx, eax\n"
+	"imul edx, DWORD PTR [_sw_lp_ctx+40]\n"
+	"add ecx, edx\n"
+	"mov edx, eax\n"
+	"imul edx, DWORD PTR [_sw_lp_ctx+44]\n"
+	"add ebx, edx\n"
+	"imul eax, DWORD PTR [_sw_lp_ctx+60]\n"
+	"add ebp, eax\n"
+	"sw_lpa_dx0:\n"
+	"mov DWORD PTR [esp+4], ecx\n"          /* iu */
+	"mov DWORD PTR [esp+8], ebx\n"          /* it */
+	"sw_lpa_px:\n"
+	"cmp ebp, DWORD PTR [esi]\n"
+	"jb sw_lpa_skip\n"
+	"mov eax, DWORD PTR [esp+4]\n"          /* iu */
+	"sar eax, 16\n"
+	"mov edx, DWORD PTR [_sw_lp_ctx+76]\n"  /* iwm1 */
+	"cmp eax, edx\n"
+	"jbe sw_lpa_tx_ok\n"
+	"sar eax, 31\n"
+	"not eax\n"
+	"and eax, edx\n"
+	"sw_lpa_tx_ok:\n"
+	"mov ecx, DWORD PTR [esp+8]\n"          /* it */
+	"sar ecx, 16\n"
+	"mov edx, DWORD PTR [_sw_lp_ctx+80]\n"  /* ihm1 */
+	"cmp ecx, edx\n"
+	"jbe sw_lpa_ty_ok\n"
+	"sar ecx, 31\n"
+	"not ecx\n"
+	"and ecx, edx\n"
+	"sw_lpa_ty_ok:\n"
+	"imul ecx, DWORD PTR [_sw_lp_ctx+72]\n" /* ty * iw */
+	"add eax, ecx\n"
+	"mov edx, DWORD PTR [_sw_lp_ctx+68]\n"  /* tex */
+	"movzx eax, WORD PTR [edx+eax*2]\n"     /* texel */
+	"test eax, eax\n"
+	"jz sw_lpa_skip\n"
+	"mov edx, eax\n"
+	"and edx, 31\n"
+	"mov ecx, DWORD PTR [_sw_lp_ctx+92]\n"  /* blut */
+	"movzx ebx, BYTE PTR [ecx+edx]\n"
+	"mov edx, eax\n"
+	"shr edx, 11\n"
+	"mov ecx, DWORD PTR [_sw_lp_ctx+84]\n"  /* rhi */
+	"or bx, WORD PTR [ecx+edx*2]\n"
+	"shr eax, 5\n"
+	"and eax, 63\n"
+	"mov ecx, DWORD PTR [_sw_lp_ctx+88]\n"  /* gmid */
+	"movzx eax, WORD PTR [ecx+eax*2]\n"
+	"shl eax, 16\n"
+	"or eax, ebx\n"
+	"jz sw_lpa_skip\n"
+	"movzx edx, WORD PTR [edi]\n"
+	"mov ebx, edx\n"
+	"shl ebx, 16\n"
+	"or edx, ebx\n"
+	"and edx, 0x07E0F81F\n"
+	"add eax, edx\n"
+	"mov edx, eax\n"
+	"and edx, 0x08010020\n"
+	"jz sw_lpa_no_ov\n"
+	"mov ebx, edx\n"
+	"shr ebx, 5\n"
+	"sub edx, ebx\n"
+	"shr ebx, 1\n"
+	"or edx, ebx\n"
+	"or eax, edx\n"
+	"and eax, 0x07E0F81F\n"
+	"sw_lpa_no_ov:\n"
+	"mov edx, eax\n"
+	"shr edx, 16\n"
+	"or eax, edx\n"
+	"mov WORD PTR [edi], ax\n"
+	"sw_lpa_skip:\n"
+	"mov eax, DWORD PTR [_sw_lp_ctx+40]\n"
+	"add DWORD PTR [esp+4], eax\n"
+	"mov eax, DWORD PTR [_sw_lp_ctx+44]\n"
+	"add DWORD PTR [esp+8], eax\n"
+	"add ebp, DWORD PTR [_sw_lp_ctx+60]\n"
+	"add edi, 2\n"
+	"add esi, 4\n"
+	"dec DWORD PTR [esp+0]\n"
+	"jnz sw_lpa_px\n"
+	"sw_lpa_next_row:\n"
+	"mov eax, DWORD PTR [_sw_lp_ctx+96]\n"
+	"add DWORD PTR [_sw_lp_ctx+0], eax\n"
+	"mov eax, DWORD PTR [_sw_lp_ctx+100]\n"
+	"add DWORD PTR [_sw_lp_ctx+4], eax\n"
+	"mov eax, DWORD PTR [_sw_lp_ctx+48]\n"
+	"add DWORD PTR [_sw_lp_ctx+32], eax\n"
+	"mov eax, DWORD PTR [_sw_lp_ctx+52]\n"
+	"add DWORD PTR [_sw_lp_ctx+36], eax\n"
+	"mov eax, DWORD PTR [_sw_lp_ctx+64]\n"
+	"add DWORD PTR [_sw_lp_ctx+56], eax\n"
+	"dec DWORD PTR [_sw_lp_ctx+8]\n"
+	"jnz sw_lpa_row\n"
+	"add esp, 12\n"
+	"pop edi\n"
+	"pop esi\n"
+	"pop ebx\n"
+	"pop ebp\n"
+	"ret\n"
+	".att_syntax prefix\n");
+
 static void sw_line_tri_fast(const sw_line_vtx_t *a, const sw_line_vtx_t *b, const sw_line_vtx_t *c,
 	const sw_image_t *image, const uint16_t *rhi, const uint16_t *gmid, const byte *blut,
 	const byte *rlut, const byte *glut, const unsigned salpha,
@@ -7120,55 +7325,41 @@ static void sw_line_tri_fast(const sw_line_vtx_t *a, const sw_line_vtx_t *b, con
 		{
 			const int rows = phase_last - y + 1;
 			sw_stats.bench_flex_spans += (unsigned)rows;
-			uint16_t *fb_row = sw_color + (size_t)y * (size_t)sw_width;
-			const uint32_t *zb_row = sw_depth + (size_t)y * (size_t)sw_width;
-			unsigned px_acc = 0, blk_acc = 0;
-			for (; y <= phase_last; ++y, fb_row += sw_width, zb_row += sw_width)
-			{
-				const int min_ix = left_ix < right_ix ? left_ix : right_ix;
-				const int max_ix = left_ix > right_ix ? left_ix : right_ix;
-				const int xa = ClampI((min_ix + 0x7FFF) >> 16, 0, sw_width - 1);
-				const int xb = ClampI(((max_ix + 0x7FFF) >> 16) - 1, 0, sw_width - 1);
-				left_ix += left_istep;
-				right_ix += right_istep;
-				if (xa <= xb)
-				{
-					const int dx = xa - x_ref;
-					int iu = iu_ref + dx * du;
-					int it = it_ref + dx * dt;
-					uint32_t ikey = ikey_ref + (uint32_t)(dx * ikey_dx);
-					++blk_acc;
-					px_acc += (unsigned)(xb - xa + 1);
-					for (int x = xa; x <= xb; ++x, iu += du, it += dt, ikey += (uint32_t)ikey_dx)
-					{
-						if (ikey < zb_row[x])
-							continue;
-						int tx = iu >> 16;
-						int ty = it >> 16;
-						if ((unsigned)tx >= (unsigned)iw) tx = tx < 0 ? 0 : iwm1;
-						if ((unsigned)ty >= (unsigned)ih) ty = ty < 0 ? 0 : ihm1;
-						const uint16_t texel = tex[ty * iw + tx];
-						if (texel == 0)
-							continue;
-						const uint32_t add = ((uint32_t)gmid[(texel >> 5) & 63u] << 16) |
-							(uint32_t)rhi[(texel >> 11) & 31u] |
-							(uint32_t)blut[texel & 31u];
-						if (add == 0)
-							continue;
-						const uint32_t d = fb_row[x];
-						uint32_t s = ((d | (d << 16)) & 0x07E0F81Fu) + add;
-						const uint32_t ov = s & 0x08010020u;
-						if (ov != 0)
-							s = (s | ((ov - (ov >> 5)) | (ov >> 6))) & 0x07E0F81Fu;
-						fb_row[x] = (uint16_t)(s | (s >> 16));
-					}
-				}
-				iu_ref += du_y;
-				it_ref += dt_y;
-				ikey_ref += (uint32_t)ikey_dy;
-			}
-			sw_stats.bench_flex_blocks += blk_acc;
-			sw_stats.bench_pixels_flex += px_acc;
+			sw_lp_ctx.fb_row = sw_color + (size_t)y * (size_t)sw_width;
+			sw_lp_ctx.zb_row = sw_depth + (size_t)y * (size_t)sw_width;
+			sw_lp_ctx.rows = rows;
+			sw_lp_ctx.left_ix = left_ix;
+			sw_lp_ctx.left_istep = left_istep;
+			sw_lp_ctx.right_ix = right_ix;
+			sw_lp_ctx.right_istep = right_istep;
+			sw_lp_ctx.x_ref = x_ref;
+			sw_lp_ctx.iu_ref = iu_ref;
+			sw_lp_ctx.it_ref = it_ref;
+			sw_lp_ctx.du = du;
+			sw_lp_ctx.dt = dt;
+			sw_lp_ctx.du_y = du_y;
+			sw_lp_ctx.dt_y = dt_y;
+			sw_lp_ctx.ikey_ref = ikey_ref;
+			sw_lp_ctx.ikey_dx = ikey_dx;
+			sw_lp_ctx.ikey_dy = ikey_dy;
+			sw_lp_ctx.tex = tex;
+			sw_lp_ctx.iw = iw;
+			sw_lp_ctx.iwm1 = iwm1;
+			sw_lp_ctx.ihm1 = ihm1;
+			sw_lp_ctx.rhi = rhi;
+			sw_lp_ctx.gmid = gmid;
+			sw_lp_ctx.blut = blut;
+			sw_lp_ctx.fb_stride = sw_width * 2;
+			sw_lp_ctx.zb_stride = sw_width * 4;
+			sw_lp_ctx.width_m1 = sw_width - 1;
+			sw_lp_ctx.px_acc = 0;
+			sw_lp_ctx.blk_acc = 0;
+			sw_line_phase_add_pmmx();
+			y = phase_last + 1;
+			left_ix = sw_lp_ctx.left_ix;
+			right_ix = sw_lp_ctx.right_ix;
+			sw_stats.bench_flex_blocks += sw_lp_ctx.blk_acc;
+			sw_stats.bench_pixels_flex += sw_lp_ctx.px_acc;
 		}
 		else
 		for (; y <= phase_last; ++y)
@@ -7421,7 +7612,8 @@ static void draw_line_sprite(const entity_t *entity, const sw_model_t *model)
 	if (zs >= SW_NEAR_CLIP && ze >= SW_NEAR_CLIP)
 	{
 		const float half_w = max(fabsf(entity->scale), fabsf(entity->scale2)) * 0.5f;
-		const float inv_zs = 1.0f / zs, inv_ze = 1.0f / ze;
+		const float inv_zprod = 1.0f / (zs * ze);
+		const float inv_zs = ze * inv_zprod, inv_ze = zs * inv_zprod;
 		const float pad_x = half_w * projection_x * max(inv_zs, inv_ze) + 2.0f;
 		const float pad_y = half_w * projection_y * max(inv_zs, inv_ze) + 2.0f;
 		const float cx = sw_refdef.x + sw_refdef.width * 0.5f;
@@ -7491,18 +7683,27 @@ static void draw_line_sprite(const entity_t *entity, const sw_model_t *model)
 					const sw_line_vtx_t v0 = { sx0 - hx0, sy0 - hy0, inv_zs, 0.0f, vt0 };
 					const sw_line_vtx_t v1 = { sx0 + hx0, sy0 + hy0, inv_zs, fw, vt0 };
 					const sw_line_vtx_t v2 = { sx1 + hx1, sy1 + hy1, inv_ze, fw, vt1 };
-					const uint16_t *const rhi = sw_flex5r_hi[cr];
-					const uint16_t *const gmid = sw_flex6g_mid[cg];
-					const byte *const blut = sw_flex5lut[cb];
-					const byte *const rlut = sw_flex5lut[cr];
-					const byte *const glut = sw_flex6lut[cg];
+					int cr_eff = cr, cg_eff = cg, cb_eff = cb;
+					unsigned salpha_eff = salpha;
+					if (additive && salpha != 255u)
+					{
+						cr_eff = (int)(((unsigned)cr * salpha + 127u) / 255u);
+						cg_eff = (int)(((unsigned)cg * salpha + 127u) / 255u);
+						cb_eff = (int)(((unsigned)cb * salpha + 127u) / 255u);
+						salpha_eff = 255u;
+					}
+					const uint16_t *const rhi = sw_flex5r_hi[cr_eff];
+					const uint16_t *const gmid = sw_flex6g_mid[cg_eff];
+					const byte *const blut = sw_flex5lut[cb_eff];
+					const byte *const rlut = sw_flex5lut[cr_eff];
+					const byte *const glut = sw_flex6lut[cg_eff];
 					sw_line_tri_fast(&v0, &v1, &v2, image, rhi, gmid, blut, rlut, glut,
-						salpha, additive, depth_write, no_depth_test);
+						salpha_eff, additive, depth_write, no_depth_test);
 					if (s1_half != 0.0f)
 					{
 						const sw_line_vtx_t v3 = { sx1 - hx1, sy1 - hy1, inv_ze, 0.0f, vt1 };
 						sw_line_tri_fast(&v0, &v2, &v3, image, rhi, gmid, blut, rlut, glut,
-							salpha, additive, depth_write, no_depth_test);
+							salpha_eff, additive, depth_write, no_depth_test);
 					}
 				}
 				++sw_stats.sprite_entities;
