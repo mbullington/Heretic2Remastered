@@ -1712,11 +1712,71 @@ typedef char sw_world_surf_ctx_iu_check[offsetof(sw_world_surf_ctx_t, iu) == 20 
 typedef char sw_world_surf_ctx_key_check[offsetof(sw_world_surf_ctx_t, ikey) == 36 ? 1 : -1];
 typedef char sw_world_surf_ctx_dw_check[offsetof(sw_world_surf_ctx_t, depth_writes) == 44 ? 1 : -1];
 
+typedef struct {
+	uint16_t *fb_row;      /*   0 */
+	uint32_t *zb_row;      /*   4 */
+	uint32_t *cw_row;      /*   8 */
+	int rows;              /*  12 */
+	int left_ix;           /*  16 */
+	int left_istep;        /*  20 */
+	int right_ix;          /*  24 */
+	int right_istep;       /*  28 */
+	float base_uz;         /*  32 */
+	float base_vz;         /*  36 */
+	float base_w;          /*  40 */
+	float guz_x;           /*  44 */
+	float gvz_x;           /*  48 */
+	float gw_x;            /*  52 */
+	float guz_y;           /*  56 */
+	float gvz_y;           /*  60 */
+	float gw_y;            /*  64 */
+	int max_u_fp;          /*  68 */
+	int max_v_fp;          /*  72 */
+	int u_lshift;          /*  76 */
+	int fb_stride;         /*  80 */
+	int zb_stride;         /*  84 */
+	int width_m1;          /*  88 */
+	int row_idx;           /*  92 */
+	unsigned total_writes; /*  96 */
+	unsigned total_pixels; /* 100 */
+	unsigned total_blocks; /* 104 */
+	int bailed;            /* 108 */
+} sw_world_surf_phase_ctx_t;
+
+typedef char sw_wsp_ctx_size_check[sizeof(sw_world_surf_phase_ctx_t) == 112 ? 1 : -1];
+typedef char sw_wsp_ctx_base_check[offsetof(sw_world_surf_phase_ctx_t, base_uz) == 32 ? 1 : -1];
+typedef char sw_wsp_ctx_maxu_check[offsetof(sw_world_surf_phase_ctx_t, max_u_fp) == 68 ? 1 : -1];
+typedef char sw_wsp_ctx_ridx_check[offsetof(sw_world_surf_phase_ctx_t, row_idx) == 92 ? 1 : -1];
+typedef char sw_wsp_ctx_bail_check[offsetof(sw_world_surf_phase_ctx_t, bailed) == 108 ? 1 : -1];
+typedef char sw_wsp_cover_stride_check[sizeof(sw_covermask[0]) == 80 ? 1 : -1];
+
+static const float sw_depth_scale_f __attribute__((used)) = SW_DEPTH_SCALE;
+static const uint32_t sw_inv_rcp30[129] __attribute__((used)) = {
+	0u, 1073741824u, 536870912u, 357913941u, 268435456u, 214748364u, 178956970u, 153391689u,
+	134217728u, 119304647u, 107374182u, 97612893u, 89478485u, 82595524u, 76695844u, 71582788u,
+	67108864u, 63161283u, 59652323u, 56512727u, 53687091u, 51130563u, 48806446u, 46684427u,
+	44739242u, 42949672u, 41297762u, 39768215u, 38347922u, 37025580u, 35791394u, 34636833u,
+	33554432u, 32537631u, 31580641u, 30678337u, 29826161u, 29020049u, 28256363u, 27531841u,
+	26843545u, 26188824u, 25565281u, 24970740u, 24403223u, 23860929u, 23342213u, 22845570u,
+	22369621u, 21913098u, 21474836u, 21053761u, 20648881u, 20259279u, 19884107u, 19522578u,
+	19173961u, 18837575u, 18512790u, 18199013u, 17895697u, 17602324u, 17318416u, 17043521u,
+	16777216u, 16519104u, 16268815u, 16025997u, 15790320u, 15561475u, 15339168u, 15123124u,
+	14913080u, 14708792u, 14510024u, 14316557u, 14128181u, 13944699u, 13765920u, 13591668u,
+	13421772u, 13256071u, 13094412u, 12936648u, 12782640u, 12632256u, 12485370u, 12341860u,
+	12201611u, 12064514u, 11930464u, 11799360u, 11671106u, 11545611u, 11422785u, 11302545u,
+	11184810u, 11069503u, 10956549u, 10845877u, 10737418u, 10631107u, 10526880u, 10424677u,
+	10324440u, 10226112u, 10129639u, 10034970u, 9942053u, 9850842u, 9761289u, 9673349u,
+	9586980u, 9502140u, 9418787u, 9336885u, 9256395u, 9177280u, 9099506u, 9023040u,
+	8947848u, 8873899u, 8801162u, 8729608u, 8659208u, 8589934u, 8521760u, 8454660u,
+	8388608u,
+};
+
 static sw_world_surf_ctx_t sw_world_surf_ctx;
+static sw_world_surf_phase_ctx_t sw_wsp_ctx;
 extern void sw_world_paint_surf_block_pmmx(void);
 extern void sw_world_paint_surf_empty_pmmx(void);
-extern void sw_world_paint_surf_empty_constz_pmmx(void);
 extern void sw_world_paint_surf_zrun_pmmx(void);
+extern void sw_world_phase_surf_pmmx(void);
 extern byte *sw_world_surf_shift_sites[16];
 extern uint32_t *sw_world_surf_ptr_sites[16];
 
@@ -2098,20 +2158,269 @@ __asm__(
 	"pop ebp\n"
 	"ret\n"
 	".p2align 4\n"
-	".globl _sw_world_paint_surf_empty_constz_pmmx\n"
-	"_sw_world_paint_surf_empty_constz_pmmx:\n"
+	".globl _sw_world_phase_surf_pmmx\n"
+	"_sw_world_phase_surf_pmmx:\n"
 	"push ebp\n"
 	"push ebx\n"
 	"push esi\n"
 	"push edi\n"
-	"mov edi, DWORD PTR [_sw_world_surf_ctx+0]\n"
-	"mov esi, DWORD PTR [_sw_world_surf_ctx+4]\n"
-	"mov ecx, DWORD PTR [_sw_world_surf_ctx+20]\n"
-	"mov eax, DWORD PTR [_sw_world_surf_ctx+24]\n"
-	"mov ebp, DWORD PTR [_sw_world_surf_ctx+36]\n"
-	"sub DWORD PTR [_sw_world_surf_ctx+12], 4\n"
-	"jl sw_sfec_tail_entry\n"
-	"sw_sfec_px4:\n"
+	"sub esp, 64\n"
+	"sw_wsp_row:\n"
+	"mov eax, DWORD PTR [_sw_wsp_ctx+16]\n"
+	"mov edx, DWORD PTR [_sw_wsp_ctx+24]\n"
+	"mov ecx, eax\n"
+	"add ecx, DWORD PTR [_sw_wsp_ctx+20]\n"
+	"mov DWORD PTR [_sw_wsp_ctx+16], ecx\n"
+	"mov ecx, edx\n"
+	"add ecx, DWORD PTR [_sw_wsp_ctx+28]\n"
+	"mov DWORD PTR [_sw_wsp_ctx+24], ecx\n"
+	"cmp eax, edx\n"
+	"jle sw_wsp_ordered\n"
+	"xchg eax, edx\n"
+	"sw_wsp_ordered:\n"
+	"add eax, 0x7FFF\n"
+	"sar eax, 16\n"
+	"test eax, eax\n"
+	"jns sw_wsp_xa_ge0\n"
+	"xor eax, eax\n"
+	"sw_wsp_xa_ge0:\n"
+	"mov ecx, DWORD PTR [_sw_wsp_ctx+88]\n"
+	"cmp eax, ecx\n"
+	"jle sw_wsp_xa_ok\n"
+	"mov eax, ecx\n"
+	"sw_wsp_xa_ok:\n"
+	"add edx, 0x7FFF\n"
+	"sar edx, 16\n"
+	"dec edx\n"
+	"test edx, edx\n"
+	"jns sw_wsp_xb_ge0\n"
+	"xor edx, edx\n"
+	"sw_wsp_xb_ge0:\n"
+	"cmp edx, ecx\n"
+	"jle sw_wsp_xb_ok\n"
+	"mov edx, ecx\n"
+	"sw_wsp_xb_ok:\n"
+	"sub edx, eax\n"
+	"jl sw_wsp_next_row\n"
+	"inc edx\n"
+	"mov DWORD PTR [esp+0], eax\n"
+	"mov DWORD PTR [esp+8], edx\n"
+	"add DWORD PTR [_sw_wsp_ctx+100], edx\n"
+	"lea ecx, [eax+edx-1]\n"
+	"mov esi, DWORD PTR [_sw_wsp_ctx+8]\n"
+	"mov ebx, eax\n"
+	"shr ebx, 5\n"
+	"mov edi, ecx\n"
+	"shr edi, 5\n"
+	"and eax, 31\n"
+	"and ecx, 31\n"
+	"mov ebp, DWORD PTR [_sw_lowmask_tab+eax*4]\n"
+	"not ebp\n"
+	"mov ecx, DWORD PTR [_sw_lowmask_tab+ecx*4+4]\n"
+	"cmp ebx, edi\n"
+	"jne sw_wsp_multi_word\n"
+	"and ebp, ecx\n"
+	"mov eax, DWORD PTR [esi+ebx*4]\n"
+	"mov edx, eax\n"
+	"and edx, ebp\n"
+	"cmp edx, ebp\n"
+	"je sw_wsp_next_row\n"
+	"test edx, edx\n"
+	"jnz sw_wsp_row_mixed\n"
+	"or eax, ebp\n"
+	"mov DWORD PTR [esi+ebx*4], eax\n"
+	"mov DWORD PTR [esp+12], 1\n"
+	"jmp sw_wsp_visible_row\n"
+	"sw_wsp_multi_word:\n"
+	"mov eax, DWORD PTR [esi+ebx*4]\n"
+	"and eax, ebp\n"
+	"mov edx, DWORD PTR [esi+edi*4]\n"
+	"and edx, ecx\n"
+	"cmp eax, ebp\n"
+	"jne sw_wsp_mw_chk_empty\n"
+	"cmp edx, ecx\n"
+	"jne sw_wsp_row_mixed\n"
+	"lea eax, [ebx+1]\n"
+	"sw_wsp_mw_cov_loop:\n"
+	"cmp eax, edi\n"
+	"jge sw_wsp_next_row\n"
+	"cmp DWORD PTR [esi+eax*4], -1\n"
+	"jne sw_wsp_row_mixed\n"
+	"inc eax\n"
+	"jmp sw_wsp_mw_cov_loop\n"
+	"sw_wsp_mw_chk_empty:\n"
+	"or eax, edx\n"
+	"jnz sw_wsp_row_mixed\n"
+	"lea eax, [ebx+1]\n"
+	"sw_wsp_mw_emp_loop:\n"
+	"cmp eax, edi\n"
+	"jge sw_wsp_mw_mark_empty\n"
+	"cmp DWORD PTR [esi+eax*4], 0\n"
+	"jne sw_wsp_row_mixed\n"
+	"inc eax\n"
+	"jmp sw_wsp_mw_emp_loop\n"
+	"sw_wsp_mw_mark_empty:\n"
+	"or DWORD PTR [esi+ebx*4], ebp\n"
+	"or DWORD PTR [esi+edi*4], ecx\n"
+	"lea eax, [ebx+1]\n"
+	"sw_wsp_mw_fill_loop:\n"
+	"cmp eax, edi\n"
+	"jge sw_wsp_mw_empty_done\n"
+	"mov DWORD PTR [esi+eax*4], -1\n"
+	"inc eax\n"
+	"jmp sw_wsp_mw_fill_loop\n"
+	"sw_wsp_mw_empty_done:\n"
+	"mov DWORD PTR [esp+12], 1\n"
+	"jmp sw_wsp_visible_row\n"
+	"sw_wsp_row_mixed:\n"
+	"mov DWORD PTR [esp+12], 0\n"
+	"sw_wsp_visible_row:\n"
+	"fild DWORD PTR [_sw_wsp_ctx+92]\n"
+	"fld st(0)\n"
+	"fmul DWORD PTR [_sw_wsp_ctx+64]\n"
+	"fadd DWORD PTR [_sw_wsp_ctx+40]\n"
+	"fstp DWORD PTR [esp+52]\n"
+	"fld st(0)\n"
+	"fmul DWORD PTR [_sw_wsp_ctx+56]\n"
+	"fadd DWORD PTR [_sw_wsp_ctx+32]\n"
+	"fstp DWORD PTR [esp+44]\n"
+	"fmul DWORD PTR [_sw_wsp_ctx+60]\n"
+	"fadd DWORD PTR [_sw_wsp_ctx+36]\n"
+	"fstp DWORD PTR [esp+48]\n"
+	"sw_wsp_blk_loop:\n"
+	"mov eax, DWORD PTR [esp+8]\n"
+	"cmp eax, 128\n"
+	"jle sw_wsp_blk_le128\n"
+	"mov eax, 128\n"
+	"sw_wsp_blk_le128:\n"
+	"mov DWORD PTR [esp+4], eax\n"
+	"mov DWORD PTR [esp+56], eax\n"
+	"add eax, DWORD PTR [esp+0]\n"
+	"mov DWORD PTR [esp+60], eax\n"
+	"fild DWORD PTR [esp+0]\n"
+	"fmul DWORD PTR [_sw_wsp_ctx+52]\n"
+	"fadd DWORD PTR [esp+52]\n"
+	"fst DWORD PTR [esp+16]\n"
+	"fild DWORD PTR [esp+60]\n"
+	"fmul DWORD PTR [_sw_wsp_ctx+52]\n"
+	"fadd DWORD PTR [esp+52]\n"
+	"fst DWORD PTR [esp+20]\n"
+	"fmul st(0), st(1)\n"
+	"fstp DWORD PTR [esp+24]\n"
+	"mov eax, DWORD PTR [esp+16]\n"
+	"sub eax, 0x2B8CBCCC\n"
+	"cmp eax, 0x13F33CA6\n"
+	"ja sw_wsp_w_special\n"
+	"mov eax, DWORD PTR [esp+20]\n"
+	"sub eax, 0x2B8CBCCC\n"
+	"cmp eax, 0x13F33CA6\n"
+	"ja sw_wsp_w_special\n"
+	"fld1\n"
+	"fdiv DWORD PTR [esp+24]\n"
+	"inc DWORD PTR [_sw_wsp_ctx+104]\n"
+	"mov eax, DWORD PTR [esp+0]\n"
+	"mov edi, DWORD PTR [_sw_wsp_ctx+0]\n"
+	"lea edi, [edi+eax*2]\n"
+	"mov esi, DWORD PTR [_sw_wsp_ctx+4]\n"
+	"lea esi, [esi+eax*4]\n"
+	"mov eax, DWORD PTR [esp+56]\n"
+	"sub DWORD PTR [esp+8], eax\n"
+	"mov ebx, DWORD PTR [_sw_inv_rcp30+eax*4]\n"
+	"fld st(1)\n"
+	"fmul DWORD PTR [_sw_depth_scale_f]\n"
+	"fistp DWORD PTR [esp+40]\n"
+	"fxch st(1)\n"
+	"fmul st(0), st(1)\n"
+	"fxch st(1)\n"
+	"fmul DWORD PTR [esp+20]\n"
+	"sw_wsp_have_iz:\n"
+	"fild DWORD PTR [esp+0]\n"
+	"fld st(0)\n"
+	"fmul DWORD PTR [_sw_wsp_ctx+44]\n"
+	"fadd DWORD PTR [esp+44]\n"
+	"fmul st(0), st(2)\n"
+	"fistp DWORD PTR [esp+24]\n"
+	"fmul DWORD PTR [_sw_wsp_ctx+48]\n"
+	"fadd DWORD PTR [esp+48]\n"
+	"fmulp st(1), st(0)\n"
+	"fistp DWORD PTR [esp+28]\n"
+	"fild DWORD PTR [esp+60]\n"
+	"fld st(0)\n"
+	"fmul DWORD PTR [_sw_wsp_ctx+44]\n"
+	"fadd DWORD PTR [esp+44]\n"
+	"fmul st(0), st(2)\n"
+	"fistp DWORD PTR [esp+32]\n"
+	"fmul DWORD PTR [_sw_wsp_ctx+48]\n"
+	"fadd DWORD PTR [esp+48]\n"
+	"fmulp st(1), st(0)\n"
+	"fistp DWORD PTR [esp+36]\n"
+	"mov ecx, DWORD PTR [_sw_wsp_ctx+68]\n"
+	"mov eax, DWORD PTR [esp+24]\n"
+	"cmp eax, 128\n"
+	"jge sw_wsp_iu0_lo\n"
+	"mov eax, 128\n"
+	"sw_wsp_iu0_lo:\n"
+	"cmp eax, ecx\n"
+	"jle sw_wsp_iu0_hi\n"
+	"mov eax, ecx\n"
+	"sw_wsp_iu0_hi:\n"
+	"mov DWORD PTR [esp+24], eax\n"
+	"mov edx, DWORD PTR [esp+32]\n"
+	"cmp edx, 128\n"
+	"jge sw_wsp_iu1_lo\n"
+	"mov edx, 128\n"
+	"sw_wsp_iu1_lo:\n"
+	"cmp edx, ecx\n"
+	"jle sw_wsp_iu1_hi\n"
+	"mov edx, ecx\n"
+	"sw_wsp_iu1_hi:\n"
+	"sub edx, eax\n"
+	"mov eax, edx\n"
+	"imul ebx\n"
+	"shld edx, eax, 2\n"
+	"mov ecx, DWORD PTR [_sw_wsp_ctx+76]\n"
+	"shl edx, cl\n"
+	"mov DWORD PTR [_sw_world_surf_ctx+28], edx\n"
+	"mov eax, DWORD PTR [esp+24]\n"
+	"shl eax, cl\n"
+	"mov DWORD PTR [esp+24], eax\n"
+	"mov ecx, DWORD PTR [_sw_wsp_ctx+72]\n"
+	"mov eax, DWORD PTR [esp+28]\n"
+	"cmp eax, 128\n"
+	"jge sw_wsp_iv0_lo\n"
+	"mov eax, 128\n"
+	"sw_wsp_iv0_lo:\n"
+	"cmp eax, ecx\n"
+	"jle sw_wsp_iv0_hi\n"
+	"mov eax, ecx\n"
+	"sw_wsp_iv0_hi:\n"
+	"mov DWORD PTR [esp+28], eax\n"
+	"mov edx, DWORD PTR [esp+36]\n"
+	"cmp edx, 128\n"
+	"jge sw_wsp_iv1_lo\n"
+	"mov edx, 128\n"
+	"sw_wsp_iv1_lo:\n"
+	"cmp edx, ecx\n"
+	"jle sw_wsp_iv1_hi\n"
+	"mov edx, ecx\n"
+	"sw_wsp_iv1_hi:\n"
+	"sub edx, eax\n"
+	"mov eax, edx\n"
+	"imul ebx\n"
+	"shld edx, eax, 2\n"
+	"shl edx, 8\n"
+	"mov DWORD PTR [_sw_world_surf_ctx+32], edx\n"
+	"mov eax, DWORD PTR [esp+28]\n"
+	"shl eax, 8\n"
+	"cmp DWORD PTR [esp+12], 0\n"
+	"jz sw_wsp_blk_mixed\n"
+	"mov ecx, DWORD PTR [esp+24]\n"
+	"mov ebp, DWORD PTR [esp+40]\n"
+	"mov edx, DWORD PTR [esp+56]\n"
+	"add DWORD PTR [_sw_wsp_ctx+96], edx\n"
+	"sub DWORD PTR [esp+4], 4\n"
+	"jl sw_wsp_tail_entry\n"
+	"sw_wsp_px4:\n"
 	"mov edx, eax\n"
 	"shr edx, 24\n"
 	".byte 0x0f, 0xa4, 0xca\n"
@@ -2122,6 +2431,7 @@ __asm__(
 	"mov DWORD PTR [esi+0], ebp\n"
 	"add ecx, DWORD PTR [_sw_world_surf_ctx+28]\n"
 	"add eax, DWORD PTR [_sw_world_surf_ctx+32]\n"
+	"add ebp, DWORD PTR [_sw_world_surf_ctx+40]\n"
 	"mov edx, eax\n"
 	"shr edx, 24\n"
 	".byte 0x0f, 0xa4, 0xca\n"
@@ -2132,6 +2442,7 @@ __asm__(
 	"mov DWORD PTR [esi+4], ebp\n"
 	"add ecx, DWORD PTR [_sw_world_surf_ctx+28]\n"
 	"add eax, DWORD PTR [_sw_world_surf_ctx+32]\n"
+	"add ebp, DWORD PTR [_sw_world_surf_ctx+40]\n"
 	"mov edx, eax\n"
 	"shr edx, 24\n"
 	".byte 0x0f, 0xa4, 0xca\n"
@@ -2142,6 +2453,7 @@ __asm__(
 	"mov DWORD PTR [esi+8], ebp\n"
 	"add ecx, DWORD PTR [_sw_world_surf_ctx+28]\n"
 	"add eax, DWORD PTR [_sw_world_surf_ctx+32]\n"
+	"add ebp, DWORD PTR [_sw_world_surf_ctx+40]\n"
 	"mov edx, eax\n"
 	"shr edx, 24\n"
 	".byte 0x0f, 0xa4, 0xca\n"
@@ -2152,14 +2464,15 @@ __asm__(
 	"mov DWORD PTR [esi+12], ebp\n"
 	"add ecx, DWORD PTR [_sw_world_surf_ctx+28]\n"
 	"add eax, DWORD PTR [_sw_world_surf_ctx+32]\n"
+	"add ebp, DWORD PTR [_sw_world_surf_ctx+40]\n"
 	"add edi, 8\n"
 	"add esi, 16\n"
-	"sub DWORD PTR [_sw_world_surf_ctx+12], 4\n"
-	"jge sw_sfec_px4\n"
-	"sw_sfec_tail_entry:\n"
-	"add DWORD PTR [_sw_world_surf_ctx+12], 4\n"
-	"jz sw_sfec_done\n"
-	"sw_sfec_tail:\n"
+	"sub DWORD PTR [esp+4], 4\n"
+	"jge sw_wsp_px4\n"
+	"sw_wsp_tail_entry:\n"
+	"add DWORD PTR [esp+4], 4\n"
+	"jz sw_wsp_blk_done\n"
+	"sw_wsp_tail:\n"
 	"mov edx, eax\n"
 	"shr edx, 24\n"
 	".byte 0x0f, 0xa4, 0xca\n"
@@ -2170,11 +2483,87 @@ __asm__(
 	"mov DWORD PTR [esi], ebp\n"
 	"add ecx, DWORD PTR [_sw_world_surf_ctx+28]\n"
 	"add eax, DWORD PTR [_sw_world_surf_ctx+32]\n"
+	"add ebp, DWORD PTR [_sw_world_surf_ctx+40]\n"
 	"add edi, 2\n"
 	"add esi, 4\n"
-	"dec DWORD PTR [_sw_world_surf_ctx+12]\n"
-	"jnz sw_sfec_tail\n"
-	"sw_sfec_done:\n"
+	"dec DWORD PTR [esp+4]\n"
+	"jnz sw_wsp_tail\n"
+	"jmp sw_wsp_blk_done\n"
+	"sw_wsp_blk_mixed:\n"
+	"mov DWORD PTR [_sw_world_surf_ctx+0], edi\n"
+	"mov DWORD PTR [_sw_world_surf_ctx+4], esi\n"
+	"mov edx, DWORD PTR [esp+0]\n"
+	"mov ebx, edx\n"
+	"shr ebx, 5\n"
+	"mov esi, DWORD PTR [_sw_wsp_ctx+8]\n"
+	"lea esi, [esi+ebx*4]\n"
+	"mov DWORD PTR [_sw_world_surf_ctx+8], esi\n"
+	"mov ebx, DWORD PTR [esp+56]\n"
+	"mov DWORD PTR [_sw_world_surf_ctx+12], ebx\n"
+	"and edx, 31\n"
+	"mov DWORD PTR [_sw_world_surf_ctx+16], edx\n"
+	"mov ecx, DWORD PTR [esp+24]\n"
+	"mov DWORD PTR [_sw_world_surf_ctx+20], ecx\n"
+	"mov DWORD PTR [_sw_world_surf_ctx+24], eax\n"
+	"mov ebp, DWORD PTR [esp+40]\n"
+	"mov DWORD PTR [_sw_world_surf_ctx+36], ebp\n"
+	"mov DWORD PTR [_sw_world_surf_ctx+44], 0\n"
+	"call _sw_world_paint_surf_block_pmmx\n"
+	"mov eax, DWORD PTR [_sw_world_surf_ctx+44]\n"
+	"add DWORD PTR [_sw_wsp_ctx+96], eax\n"
+	"sw_wsp_blk_done:\n"
+	"cmp DWORD PTR [esp+8], 0\n"
+	"jz sw_wsp_next_row\n"
+	"mov eax, DWORD PTR [esp+56]\n"
+	"add DWORD PTR [esp+0], eax\n"
+	"jmp sw_wsp_blk_loop\n"
+	"sw_wsp_w_special:\n"
+	"fstp st(0)\n"
+	"mov eax, DWORD PTR [esp+16]\n"
+	"test eax, eax\n"
+	"jle sw_wsp_bail_w0\n"
+	"mov edx, DWORD PTR [esp+20]\n"
+	"cmp edx, 0x1E3CE508\n"
+	"jge sw_wsp_ws_w1ok\n"
+	"mov DWORD PTR [esp+20], 0x1E3CE508\n"
+	"sw_wsp_ws_w1ok:\n"
+	"cmp eax, 0x3F800000\n"
+	"jae sw_wsp_ws_keymax\n"
+	"fld DWORD PTR [esp+16]\n"
+	"fmul DWORD PTR [_sw_depth_scale_f]\n"
+	"fistp DWORD PTR [esp+40]\n"
+	"jmp sw_wsp_ws_iz\n"
+	"sw_wsp_ws_keymax:\n"
+	"mov DWORD PTR [esp+40], 2147480000\n"
+	"sw_wsp_ws_iz:\n"
+	"fld1\n"
+	"fdiv DWORD PTR [esp+20]\n"
+	"fld1\n"
+	"fdiv DWORD PTR [esp+16]\n"
+	"inc DWORD PTR [_sw_wsp_ctx+104]\n"
+	"mov eax, DWORD PTR [esp+0]\n"
+	"mov edi, DWORD PTR [_sw_wsp_ctx+0]\n"
+	"lea edi, [edi+eax*2]\n"
+	"mov esi, DWORD PTR [_sw_wsp_ctx+4]\n"
+	"lea esi, [esi+eax*4]\n"
+	"mov eax, DWORD PTR [esp+56]\n"
+	"sub DWORD PTR [esp+8], eax\n"
+	"mov ebx, DWORD PTR [_sw_inv_rcp30+eax*4]\n"
+	"jmp sw_wsp_have_iz\n"
+	"sw_wsp_bail_w0:\n"
+	"mov DWORD PTR [_sw_wsp_ctx+108], 1\n"
+	"jmp sw_wsp_done\n"
+	"sw_wsp_next_row:\n"
+	"mov eax, DWORD PTR [_sw_wsp_ctx+80]\n"
+	"add DWORD PTR [_sw_wsp_ctx+0], eax\n"
+	"mov eax, DWORD PTR [_sw_wsp_ctx+84]\n"
+	"add DWORD PTR [_sw_wsp_ctx+4], eax\n"
+	"add DWORD PTR [_sw_wsp_ctx+8], 80\n"
+	"inc DWORD PTR [_sw_wsp_ctx+92]\n"
+	"dec DWORD PTR [_sw_wsp_ctx+12]\n"
+	"jnz sw_wsp_row\n"
+	"sw_wsp_done:\n"
+	"add esp, 64\n"
 	"pop edi\n"
 	"pop esi\n"
 	"pop ebx\n"
@@ -2299,10 +2688,9 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 	const int max_v_fp = (surf->surf_h << 16) - 128;
 	const int u_lshift = (32 - (int)surf->stride_shift) - 16;
 	const float gw_abs = fabsf(gradient_w_x);
-	const float gwy_abs = fabsf(gradient_w_y);
 	const qboolean flat_z_face = gw_abs < 1e-7f;
-	const qboolean const_z_step = face_ikey_step == 0;
 	const qboolean ftb_mask = sw_world_ftb_mask_active;
+	unsigned loc_spans = 0, loc_blocks = 0, loc_writes = 0, loc_pixels = 0;
 
 	int left_prev = top, left_cur = top;
 	int right_prev = top, right_cur = top;
@@ -2340,11 +2728,40 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 
 	const float x_org = 0.5f - v0->x;
 	const float y_org = (float)y + 0.5f - v0->y;
-	float base_uz = s_v0_uz + s_guz_x * x_org + s_guz_y * y_org;
-	float base_vz = s_v0_vz + s_gvz_x * x_org + s_gvz_y * y_org;
-	float base_w = v0->inverse_z + gradient_w_x * x_org + gradient_w_y * y_org;
+	const float base_uz0 = s_v0_uz + s_guz_x * x_org + s_guz_y * y_org;
+	const float base_vz0 = s_v0_vz + s_gvz_x * x_org + s_gvz_y * y_org;
+	const float base_w0 = v0->inverse_z + gradient_w_x * x_org + gradient_w_y * y_org;
+	float base_uz = base_uz0;
+	float base_vz = base_vz0;
+	float base_w = base_w0;
 	uint16_t *fb_row = sw_color + (size_t)y * (size_t)sw_width;
 	uint32_t *zb_row = sw_depth + (size_t)y * (size_t)sw_width;
+	if (ftb_mask)
+	{
+		sw_wsp_ctx.fb_row = fb_row;
+		sw_wsp_ctx.zb_row = zb_row;
+		sw_wsp_ctx.cw_row = sw_covermask[y];
+		sw_wsp_ctx.base_uz = base_uz0;
+		sw_wsp_ctx.base_vz = base_vz0;
+		sw_wsp_ctx.base_w = base_w0;
+		sw_wsp_ctx.guz_x = s_guz_x;
+		sw_wsp_ctx.gvz_x = s_gvz_x;
+		sw_wsp_ctx.gw_x = gradient_w_x;
+		sw_wsp_ctx.guz_y = s_guz_y;
+		sw_wsp_ctx.gvz_y = s_gvz_y;
+		sw_wsp_ctx.gw_y = gradient_w_y;
+		sw_wsp_ctx.max_u_fp = max_u_fp;
+		sw_wsp_ctx.max_v_fp = max_v_fp;
+		sw_wsp_ctx.u_lshift = u_lshift;
+		sw_wsp_ctx.fb_stride = sw_width * 2;
+		sw_wsp_ctx.zb_stride = sw_width * 4;
+		sw_wsp_ctx.width_m1 = sw_width - 1;
+		sw_wsp_ctx.row_idx = 0;
+		sw_wsp_ctx.total_writes = 0;
+		sw_wsp_ctx.total_pixels = 0;
+		sw_wsp_ctx.total_blocks = 0;
+		sw_wsp_ctx.bailed = 0;
+	}
 
 	while (y <= scan_last)
 	{
@@ -2357,218 +2774,40 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 			phase_last = min(phase_last, sw_ceil_int(verts[right_cur].y - 0.5f) - 1);
 		if (phase_last < y)
 			phase_last = y;
-		// Exact vertical-wall zero-float phase fast path: when both edges are vertical
-		// (left_istep == 0 && right_istep == 0) and depth is constant vertically
-		// (gwy_abs * rows <= 1e-4 * w_min), w(x), iz(x), and ikey(x) are constant
-		// across all rows of the phase while u(y), v(y), and their x-steps step linearly
-		// in pure integer fixed-point (zero fdiv/lrint/float ops per row).
-		if (edges_fixed && left_istep == 0 && right_istep == 0 && phase_last > y)
+		// Whole-phase P55C asm fast path for all static FTB world faces:
+		// steps edges, tests covermask (zero FPU on covered rows), computes
+		// 1/(w0*w1) Montgomery batch inversion overlapped with integer setup,
+		// and paints empty rows inline x4-unrolled without per-row C calls.
+		if (edges_fixed && ftb_mask)
 		{
-			const int min_ix = left_ix < right_ix ? left_ix : right_ix;
-			const int max_ix = left_ix > right_ix ? left_ix : right_ix;
-			const int xa = ClampI((min_ix + 0x7FFF) >> 16, 0, sw_width - 1);
-			const int xb = ClampI(((max_ix + 0x7FFF) >> 16) - 1, 0, sw_width - 1);
 			const int rows = phase_last - y + 1;
-			if (xa > xb)
-			{
-				sw_stats.bench_world_spans += (unsigned)rows;
-				y = phase_last + 1;
-				const float frows = (float)rows;
-				base_uz += s_guz_y * frows;
-				base_vz += s_gvz_y * frows;
-				base_w += gradient_w_y * frows;
-				fb_row += (size_t)rows * (size_t)sw_width;
-				zb_row += (size_t)rows * (size_t)sw_width;
-				goto phase_advance;
-			}
-			const int span_len = xb - xa + 1;
-			const float fxa = (float)xa;
-			const float w_left = base_w + gradient_w_x * fxa;
-			const float w_right = w_left + gradient_w_x * (float)span_len;
-			const float w_min = w_left < w_right ? w_left : w_right;
-			if (w_min > 1e-6f && gwy_abs * (float)rows <= 1e-4f * w_min && span_len <= 3 * SW_WORLD_SPAN_STEP)
-			{
-				int b_x[3], b_len[3], b_iu[3], b_iv[3], b_ius[3], b_ivs[3];
-				int b_duy[3], b_dvy[3], b_diusy[3], b_divsy[3];
-				uint32_t b_ikey[3];
-				int num_blocks = 0;
-				qboolean fast_ok = true;
-				int bx = xa, brem = span_len;
-				float bw = w_left;
-				float buz = base_uz + s_guz_x * fxa;
-				float bvz = base_vz + s_gvz_x * fxa;
-				float biz0 = 1.0f / bw;
-				const float frows_m1 = (float)(rows - 1);
-				while (brem > 0)
-				{
-					const int block = brem <= SW_WORLD_SPAN_STEP ? brem : SW_WORLD_SPAN_STEP;
-					const float fblock = (float)block;
-					const float bw_end = bw + gradient_w_x * fblock;
-					const float biz1 = 1.0f / bw_end;
-					const float buz1 = buz + s_guz_x * fblock;
-					const float bvz1 = bvz + s_gvz_x * fblock;
-					const float u0_top = buz * biz0, v0_top = bvz * biz0;
-					const float u1_top = buz1 * biz1, v1_top = bvz1 * biz1;
-					const float du0_y_f = s_guz_y * biz0, dv0_y_f = s_gvz_y * biz0;
-					const float du1_y_f = s_guz_y * biz1, dv1_y_f = s_gvz_y * biz1;
-					const float u0_bot = u0_top + du0_y_f * frows_m1;
-					const float v0_bot = v0_top + dv0_y_f * frows_m1;
-					const float u1_bot = u1_top + du1_y_f * frows_m1;
-					const float v1_bot = v1_top + dv1_y_f * frows_m1;
-					const int iu0_t = sw_lrint(u0_top), iv0_t = sw_lrint(v0_top);
-					const int iu1_t = sw_lrint(u1_top), iv1_t = sw_lrint(v1_top);
-					const int iu0_b = sw_lrint(u0_bot), iv0_b = sw_lrint(v0_bot);
-					const int iu1_b = sw_lrint(u1_bot), iv1_b = sw_lrint(v1_bot);
-					if (iu0_t < 128 || iu0_t > max_u_fp || iu1_t < 128 || iu1_t > max_u_fp ||
-						iv0_t < 128 || iv0_t > max_v_fp || iv1_t < 128 || iv1_t > max_v_fp ||
-						iu0_b < 128 || iu0_b > max_u_fp || iu1_b < 128 || iu1_b > max_u_fp ||
-						iv0_b < 128 || iv0_b > max_v_fp || iv1_b < 128 || iv1_b > max_v_fp)
-					{
-						fast_ok = false;
-						break;
-					}
-					const float inv_blk = SW_INV_WIDTH(block);
-					b_x[num_blocks] = bx;
-					b_len[num_blocks] = block;
-					b_iu[num_blocks] = iu0_t;
-					b_iv[num_blocks] = iv0_t;
-					b_ius[num_blocks] = sw_lrint((u1_top - u0_top) * inv_blk);
-					b_ivs[num_blocks] = sw_lrint((v1_top - v0_top) * inv_blk);
-					b_duy[num_blocks] = sw_lrint(du0_y_f);
-					b_dvy[num_blocks] = sw_lrint(dv0_y_f);
-					b_diusy[num_blocks] = sw_lrint((du1_y_f - du0_y_f) * inv_blk);
-					b_divsy[num_blocks] = sw_lrint((dv1_y_f - dv0_y_f) * inv_blk);
-					b_ikey[num_blocks] = sw_depth_key(bw);
-					++num_blocks;
-					bw = bw_end; biz0 = biz1; buz = buz1; bvz = bvz1;
-					bx += block; brem -= block;
-				}
-				if (fast_ok)
-				{
-					const int w0 = xa >> 5, w1 = xb >> 5;
-					const uint32_t m0 = (w0 == w1)
-						? ((~sw_lowmask_tab[xa & 31]) & sw_lowmask_tab[(xb & 31) + 1])
-						: (~sw_lowmask_tab[xa & 31]);
-					const uint32_t m1 = sw_lowmask_tab[(xb & 31) + 1];
-					for (; y <= phase_last; ++y, fb_row += sw_width, zb_row += sw_width)
-					{
-						++sw_stats.bench_world_spans;
-						uint32_t *const cw = sw_covermask[y];
-						qboolean span_empty = false;
-						if (ftb_mask)
-						{
-							qboolean covered = false;
-							if (w0 == w1)
-							{
-								const uint32_t bits = cw[w0] & m0;
-								if (bits == m0)
-									covered = true;
-								else if (bits == 0)
-								{
-									cw[w0] |= m0;
-									span_empty = true;
-								}
-							}
-							else
-							{
-								const uint32_t b0 = cw[w0] & m0;
-								const uint32_t b1 = cw[w1] & m1;
-								if (b0 == m0 && b1 == m1)
-								{
-									int wi = w0 + 1;
-									while (wi < w1 && cw[wi] == 0xFFFFFFFFu)
-										++wi;
-									covered = (wi == w1);
-								}
-								else if (b0 == 0 && b1 == 0)
-								{
-									int wi = w0 + 1;
-									while (wi < w1 && cw[wi] == 0)
-										++wi;
-									if (wi == w1)
-									{
-										cw[w0] |= m0;
-										for (int wi2 = w0 + 1; wi2 < w1; ++wi2)
-											cw[wi2] = 0xFFFFFFFFu;
-										cw[w1] |= m1;
-										span_empty = true;
-									}
-								}
-							}
-							if (covered)
-							{
-								sw_stats.bench_world_zreject += (unsigned)span_len;
-								sw_stats.bench_pixels_world += (unsigned)span_len;
-								sw_stats.bench_walked_world += (unsigned)span_len;
-								for (int bi = 0; bi < num_blocks; ++bi)
-								{
-									b_iu[bi] += b_duy[bi];
-									b_iv[bi] += b_dvy[bi];
-									b_ius[bi] += b_diusy[bi];
-									b_ivs[bi] += b_divsy[bi];
-								}
-								continue;
-							}
-						}
-						for (int bi = 0; bi < num_blocks; ++bi)
-						{
-							++sw_stats.bench_world_blocks;
-							const int rx = b_x[bi];
-							const int rlen = b_len[bi];
-							sw_world_surf_ctx.fb = fb_row + rx;
-							sw_world_surf_ctx.zb = zb_row + rx;
-							sw_world_surf_ctx.n = rlen;
-							sw_world_surf_ctx.iu = (uint32_t)b_iu[bi] << u_lshift;
-							sw_world_surf_ctx.iv = (uint32_t)b_iv[bi] << 8;
-							sw_world_surf_ctx.iu_step = (int)((uint32_t)b_ius[bi] << u_lshift);
-							sw_world_surf_ctx.iv_step = (int)((uint32_t)b_ivs[bi] << 8);
-							sw_world_surf_ctx.ikey = b_ikey[bi];
-							unsigned blk_writes;
-							if (span_empty)
-							{
-								if (const_z_step)
-									sw_world_paint_surf_empty_constz_pmmx();
-								else
-									sw_world_paint_surf_empty_pmmx();
-								blk_writes = (unsigned)rlen;
-							}
-							else if (ftb_mask)
-							{
-								sw_world_surf_ctx.cw = cw + (rx >> 5);
-								sw_world_surf_ctx.x0_shift = rx & 31;
-								sw_world_surf_ctx.depth_writes = 0;
-								sw_world_paint_surf_block_pmmx();
-								blk_writes = sw_world_surf_ctx.depth_writes;
-							}
-							else
-							{
-								sw_world_surf_ctx.depth_writes = 0;
-								sw_world_paint_surf_zrun_pmmx();
-								blk_writes = sw_world_surf_ctx.depth_writes;
-							}
-							sw_stats.depth_writes += blk_writes;
-							sw_stats.bench_world_zaccepted += blk_writes;
-							sw_stats.bench_world_zreject += (unsigned)rlen - blk_writes;
-							sw_stats.bench_pixels_world += (unsigned)rlen;
-							b_iu[bi] += b_duy[bi];
-							b_iv[bi] += b_dvy[bi];
-							b_ius[bi] += b_diusy[bi];
-							b_ivs[bi] += b_divsy[bi];
-						}
-						sw_stats.bench_walked_world += (unsigned)span_len;
-					}
-					const float frows = (float)rows;
-					base_uz += s_guz_y * frows;
-					base_vz += s_gvz_y * frows;
-					base_w += gradient_w_y * frows;
-					goto phase_advance;
-				}
-			}
+			sw_wsp_ctx.rows = rows;
+			sw_wsp_ctx.left_ix = left_ix;
+			sw_wsp_ctx.left_istep = left_istep;
+			sw_wsp_ctx.right_ix = right_ix;
+			sw_wsp_ctx.right_istep = right_istep;
+			sw_world_phase_surf_pmmx();
+			loc_spans += (unsigned)rows;
+			if (sw_wsp_ctx.bailed)
+				goto surf_bail;
+			y = phase_last + 1;
+			left_ix = sw_wsp_ctx.left_ix;
+			right_ix = sw_wsp_ctx.right_ix;
+			goto phase_advance;
+		}
+		if (ftb_mask)
+		{
+			const float fry = (float)(y - scan_first);
+			base_uz = base_uz0 + s_guz_y * fry;
+			base_vz = base_vz0 + s_gvz_y * fry;
+			base_w = base_w0 + gradient_w_y * fry;
+			fb_row = sw_color + (size_t)y * (size_t)sw_width;
+			zb_row = sw_depth + (size_t)y * (size_t)sw_width;
 		}
 		for (; y <= phase_last; ++y, base_uz += s_guz_y, base_vz += s_gvz_y, base_w += gradient_w_y,
 			fb_row += sw_width, zb_row += sw_width)
 		{
-			++sw_stats.bench_world_spans;
+			++loc_spans;
 			int xa, xb;
 			if (edges_fixed)
 			{
@@ -2630,9 +2869,7 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 				}
 				if (covered)
 				{
-					sw_stats.bench_world_zreject += (unsigned)span_len;
-					sw_stats.bench_pixels_world += (unsigned)span_len;
-					sw_stats.bench_walked_world += (unsigned)span_len;
+					loc_pixels += (unsigned)span_len;
 					continue;
 				}
 			}
@@ -2640,7 +2877,7 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 			const float fxa = (float)xa;
 			float w = flat_z_face ? base_w : (base_w + gradient_w_x * fxa);
 			if (w <= 0.0f)
-				return;
+				goto surf_bail;
 			if (span_empty)
 			{
 				if (w0 == w1)
@@ -2659,8 +2896,6 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 			const float su0_f = uz * iz0;
 			const float sv0_f = vz * iz0;
 
-			// Single-divide fast path: horizontal floors/ceilings, straight-on walls,
-			// and short spans (<= 1.5% depth variation across the entire span).
 			if (flat_z_face || gw_abs * (float)span_len <= 0.015f * w)
 			{
 				const float dsu = flat_z_face ? (s_guz_x * iz0) : ((s_guz_x - su0_f * gradient_w_x) * iz0);
@@ -2674,7 +2909,7 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 				if ((unsigned)iu0 <= (unsigned)max_u_fp && (unsigned)iu_end <= (unsigned)max_u_fp &&
 					(unsigned)iv0 <= (unsigned)max_v_fp && (unsigned)iv_end <= (unsigned)max_v_fp)
 				{
-					++sw_stats.bench_world_blocks;
+					++loc_blocks;
 					sw_world_surf_ctx.fb = fb_row + xa;
 					sw_world_surf_ctx.zb = zb_row + xa;
 					sw_world_surf_ctx.n = span_len;
@@ -2686,10 +2921,7 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 					unsigned blk_writes;
 					if (span_empty)
 					{
-						if (const_z_step)
-							sw_world_paint_surf_empty_constz_pmmx();
-						else
-							sw_world_paint_surf_empty_pmmx();
+						sw_world_paint_surf_empty_pmmx();
 						blk_writes = (unsigned)span_len;
 					}
 					else if (ftb_mask)
@@ -2706,11 +2938,8 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 						sw_world_paint_surf_zrun_pmmx();
 						blk_writes = sw_world_surf_ctx.depth_writes;
 					}
-					sw_stats.depth_writes += blk_writes;
-					sw_stats.bench_world_zaccepted += blk_writes;
-					sw_stats.bench_world_zreject += (unsigned)span_len - blk_writes;
-					sw_stats.bench_pixels_world += (unsigned)span_len;
-					sw_stats.bench_walked_world += (unsigned)span_len;
+					loc_writes += blk_writes;
+					loc_pixels += (unsigned)span_len;
 					continue;
 				}
 			}
@@ -2726,10 +2955,10 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 			int remaining = span_len;
 			while (remaining > 0)
 			{
-				++sw_stats.bench_world_blocks;
+				++loc_blocks;
 				const int block = remaining <= SW_WORLD_SPAN_STEP ? remaining : SW_WORLD_SPAN_STEP;
 				if (w <= 0.0f)
-					return;
+					goto surf_bail;
 				const float fblock = (float)block;
 				const float w_end = w + gradient_w_x * fblock;
 				const float iz1 = 1.0f / (w_end > 1e-20f ? w_end : 1e-20f);
@@ -2758,10 +2987,7 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 				unsigned blk_writes;
 				if (span_empty)
 				{
-					if (const_z_step)
-						sw_world_paint_surf_empty_constz_pmmx();
-					else
-						sw_world_paint_surf_empty_pmmx();
+					sw_world_paint_surf_empty_pmmx();
 					blk_writes = (unsigned)block;
 				}
 				else if (ftb_mask)
@@ -2778,10 +3004,8 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 					sw_world_paint_surf_zrun_pmmx();
 					blk_writes = sw_world_surf_ctx.depth_writes;
 				}
-				sw_stats.depth_writes += blk_writes;
-				sw_stats.bench_world_zaccepted += blk_writes;
-				sw_stats.bench_world_zreject += (unsigned)block - blk_writes;
-				sw_stats.bench_pixels_world += (unsigned)block;
+				loc_writes += blk_writes;
+				loc_pixels += (unsigned)block;
 				uz = uz_next;
 				vz = vz_next;
 				iu0 = iu1;
@@ -2790,7 +3014,13 @@ static __attribute__((noinline)) void draw_face_spans_surf(const screen_vertex_t
 				x += block;
 				remaining -= block;
 			}
-			sw_stats.bench_walked_world += (unsigned)span_len;
+		}
+		if (ftb_mask)
+		{
+			sw_wsp_ctx.fb_row = fb_row;
+			sw_wsp_ctx.zb_row = zb_row;
+			sw_wsp_ctx.cw_row = sw_covermask[y];
+			sw_wsp_ctx.row_idx = y - scan_first;
 		}
 phase_advance:
 		if (y > scan_last)
@@ -2848,6 +3078,20 @@ phase_advance:
 	if (ftb_mask)
 		sw_cover_advance_open();
 	++sw_stats.triangles;
+surf_bail:
+	if (ftb_mask)
+	{
+		loc_blocks += sw_wsp_ctx.total_blocks;
+		loc_writes += sw_wsp_ctx.total_writes;
+		loc_pixels += sw_wsp_ctx.total_pixels;
+	}
+	sw_stats.bench_world_spans += loc_spans;
+	sw_stats.bench_world_blocks += loc_blocks;
+	sw_stats.depth_writes += loc_writes;
+	sw_stats.bench_world_zaccepted += loc_writes;
+	sw_stats.bench_world_zreject += loc_pixels - loc_writes;
+	sw_stats.bench_pixels_world += loc_pixels;
+	sw_stats.bench_walked_world += loc_pixels;
 }
 
 // Fast fullbright translucent world span path (SURF_TRANS33 / SURF_TRANS66
@@ -3660,13 +3904,18 @@ static __attribute__((noinline)) void draw_face_spans(const screen_vertex_t *ver
 				sw_stats.bench_frames, face_index, n, (const void *)image);
 		return;
 	}
-	// Cheap reject before gradient math: whole polygon outside the viewport.
+	// Cheap reject before gradient math: whole polygon outside the viewport
+	// or 0-height vertical sliver (scan_first > scan_last).
 	float minx = verts[0].x, maxx = verts[0].x, miny = verts[0].y, maxy = verts[0].y;
+	int top = 0, bottom = 0;
 	{
 		for (int i = 1; i < n; ++i)
 		{
-			minx = min(minx, verts[i].x); maxx = max(maxx, verts[i].x);
-			miny = min(miny, verts[i].y); maxy = max(maxy, verts[i].y);
+			const float vx = verts[i].x, vy = verts[i].y;
+			if (vx < minx) minx = vx;
+			else if (vx > maxx) maxx = vx;
+			if (vy < miny) { miny = vy; top = i; }
+			else if (vy > maxy) { maxy = vy; bottom = i; }
 		}
 		if (maxx < 0.0f || minx >= (float)sw_width || maxy < 0.0f || miny >= (float)sw_height)
 		{
@@ -3679,10 +3928,20 @@ static __attribute__((noinline)) void draw_face_spans(const screen_vertex_t *ver
 			sw_ri.Con_Printf(PRINT_ALL, "tagface pregrad bf=%u face=%d minx=%g maxx=%g miny=%g maxy=%g n=%d\n",
 				sw_stats.bench_frames, face_index, minx, maxx, miny, maxy, n);
 	}
-	// Tile round-robin: faces wholly outside the current band skip even
-	// gradient/light setup; the scan range clamp below handles straddlers.
-	if (sw_tile_world_pass && (maxy <= (float)sw_tile_y0 || miny >= (float)sw_tile_y1))
+	int scan_first = ClampI(sw_ceil_int(miny - 0.5f), 0, sw_height - 1);
+	int scan_last = ClampI(sw_ceil_int(maxy - 0.5f) - 1, 0, sw_height - 1);
+	if (sw_tile_world_pass)
+	{
+		scan_first = max(scan_first, sw_tile_y0);
+		scan_last = min(scan_last, sw_tile_y1 - 1);
+	}
+	if (scan_first > scan_last)
+	{
+		if (face_index == sw_dbg_tag_face)
+			sw_ri.Con_Printf(PRINT_ALL, "tagface abort scanrange bf=%u face=%d first=%d last=%d top=%d(%g) bottom=%d(%g)\n",
+				sw_stats.bench_frames, face_index, scan_first, scan_last, top, verts[top].y, bottom, verts[bottom].y);
 		return;
+	}
 
 	// A front-to-back opaque world face cannot paint when even its conservative
 	// screen rectangle is already covered. Reject it before gradients, light
@@ -3841,23 +4100,9 @@ static __attribute__((noinline)) void draw_face_spans(const screen_vertex_t *ver
 		(image->width & (image->width - 1)) == 0 && (image->height & (image->height - 1)) == 0 &&
 		sw_dbg_tag_face < 0 && sw_dbg_tag_y < 0 && sw_dbg_tag_x < 0)
 	{
-		int top = 0, bottom = 0;
-		for (int i = 1; i < n; ++i)
-		{
-			if (verts[i].y < verts[top].y) top = i;
-			if (verts[i].y > verts[bottom].y) bottom = i;
-		}
-		int scan_first = ClampI(sw_ceil_int(verts[top].y - 0.5f), 0, sw_height - 1);
-		int scan_last = ClampI(sw_ceil_int(verts[bottom].y - 0.5f) - 1, 0, sw_height - 1);
-		if (sw_tile_world_pass)
-		{
-			scan_first = max(scan_first, sw_tile_y0);
-			scan_last = min(scan_last, sw_tile_y1 - 1);
-		}
-		if (scan_first <= scan_last)
-			draw_face_spans_trans_fb(verts, n, v0, image, alpha,
-				gradient_uz_x, gradient_uz_y, gradient_vz_x, gradient_vz_y,
-				gradient_w_x, gradient_w_y, scan_first, scan_last, top, bottom);
+		draw_face_spans_trans_fb(verts, n, v0, image, alpha,
+			gradient_uz_x, gradient_uz_y, gradient_vz_x, gradient_vz_y,
+			gradient_w_x, gradient_w_y, scan_first, scan_last, top, bottom);
 		return;
 	}
 	if (light_alias)
@@ -3978,15 +4223,17 @@ static __attribute__((noinline)) void draw_face_spans(const screen_vertex_t *ver
 		const float wmax = vnear->inverse_z;
 		if (wmax > 1e-6f)
 		{
-			const float inv_wmax = 1.0f / wmax;
-			const float u_n = vnear->s_over_z * inv_wmax;
-			const float v_n = vnear->t_over_z * inv_wmax;
-			const float gx = max(fabsf(gradient_uz_x - u_n * gradient_w_x), fabsf(gradient_vz_x - v_n * gradient_w_x));
-			const float gy = max(fabsf(gradient_uz_y - u_n * gradient_w_y), fabsf(gradient_vz_y - v_n * gradient_w_y));
+			const float wmax2 = wmax * wmax;
+			const float gx = max(
+				fabsf(gradient_uz_x * wmax - vnear->s_over_z * gradient_w_x),
+				fabsf(gradient_vz_x * wmax - vnear->t_over_z * gradient_w_x));
+			const float gy = max(
+				fabsf(gradient_uz_y * wmax - vnear->s_over_z * gradient_w_y),
+				fabsf(gradient_vz_y * wmax - vnear->t_over_z * gradient_w_y));
 			const float gmax = max(gx, gy);
-			if (gmax >= 4.0f * wmax) surf_mip = 3;
-			else if (gmax >= 2.0f * wmax) surf_mip = 2;
-			else if (gmax >= 1.0f * wmax) surf_mip = 1;
+			if (gmax >= 4.0f * wmax2) surf_mip = 3;
+			else if (gmax >= 2.0f * wmax2) surf_mip = 2;
+			else if (gmax >= wmax2) surf_mip = 1;
 		}
 		if (surf_mip >= image->num_mips)
 			surf_mip = image->num_mips - 1;
@@ -3995,32 +4242,6 @@ static __attribute__((noinline)) void draw_face_spans(const screen_vertex_t *ver
 			++surf_mip;
 		surf = sw_get_face_surface(face_index, surf_mip, image, light_cache, face_light_stamp,
 			light_min_s, light_min_t, light_width, light_height);
-	}
-	// Scan conversion of the convex polygon (verts are ordered around the perimeter).
-	int top = 0;
-	int bottom = 0;
-	for (int i = 1; i < n; ++i)
-	{
-		if (verts[i].y < verts[top].y)
-			top = i;
-		if (verts[i].y > verts[bottom].y)
-			bottom = i;
-	}
-	int scan_first = ClampI(sw_ceil_int(verts[top].y - 0.5f), 0, sw_height - 1);
-	int scan_last = ClampI(sw_ceil_int(verts[bottom].y - 0.5f) - 1, 0, sw_height - 1);
-	if (scan_first > scan_last)
-	{
-		if (face_index == sw_dbg_tag_face)
-			sw_ri.Con_Printf(PRINT_ALL, "tagface abort scanrange bf=%u face=%d first=%d last=%d top=%d(%g) bottom=%d(%g)\n",
-				sw_stats.bench_frames, face_index, scan_first, scan_last, top, verts[top].y, bottom, verts[bottom].y);
-		return;
-	}
-	if (sw_tile_world_pass)
-	{
-		scan_first = max(scan_first, sw_tile_y0);
-		scan_last = min(scan_last, sw_tile_y1 - 1);
-		if (scan_first > scan_last)
-			return;
 	}
 
 	if (surf != NULL)
