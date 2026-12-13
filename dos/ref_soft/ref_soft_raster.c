@@ -107,6 +107,7 @@ byte sw_flex5lut[513][32];
 static byte sw_flex6lut[513][64];
 uint16_t sw_flex5r_hi[513][32];
 uint16_t sw_flex6g_mid[513][64];
+uint32_t sw_rgb565_unpack[65536];
 static qboolean sw_flexlut_ready;
 static void sw_flex_lut_init(void);
 
@@ -7739,11 +7740,7 @@ __asm__(
 	"or eax, ebx\n"
 	"jz sw_lpa_skip\n"
 	"movzx edx, WORD PTR [edi]\n"
-	"mov ebx, edx\n"
-	"shl ebx, 16\n"
-	"or edx, ebx\n"
-	"and edx, 0x07E0F81F\n"
-	"add eax, edx\n"
+	"add eax, DWORD PTR [_sw_rgb565_unpack+edx*4]\n"
 	"mov edx, eax\n"
 	"and edx, 0x08010020\n"
 	"jz sw_lpa_no_ov\n"
@@ -9455,6 +9452,7 @@ byte sw_flex5lut[513][32];
 static byte sw_flex6lut[513][64];
 uint16_t sw_flex5r_hi[513][32];
 uint16_t sw_flex6g_mid[513][64];
+uint32_t sw_rgb565_unpack[65536];
 static qboolean sw_flexlut_ready;
 
 extern uint32_t *sw_flex_skin_patch_sites[4];
@@ -9505,6 +9503,8 @@ static void sw_flex_lut_init(void)
 			sw_flex6g_mid[cr][c] = (uint16_t)((unsigned)q << 5);
 		}
 	}
+	for (unsigned d = 0; d < 65536u; ++d)
+		sw_rgb565_unpack[d] = (d | (d << 16)) & 0x07E0F81Fu;
 }
 
 #define SW_FLEX_MASK_CACHE_BITS 12
@@ -12772,10 +12772,7 @@ __asm__(
 	"test ecx, ecx\n"
 	"jz sw_pta_step1\n"
 	"movzx eax, WORD PTR [edi]\n"
-	"mov edx, eax\n"
-	"shl edx, 16\n"
-	"or eax, edx\n"
-	"and eax, 0x07e0f81f\n"
+	"mov eax, DWORD PTR [_sw_rgb565_unpack+eax*4]\n"
 	"add eax, ecx\n"
 	"mov edx, eax\n"
 	"and edx, 0x08010020\n"
@@ -13199,31 +13196,75 @@ typedef struct sw_dl_color_row_s {
 static sw_dl_color_row_t sw_dl_color_rows[SW_DL_COLOR_SLOTS];
 
 typedef struct sw_dl_ctx_s {
-	uint16_t *dst;          /*  0 */
-	const uint32_t *zbr;    /*  4 */
-	const byte *q_ptr;      /*  8 */
-	const uint32_t *rbg_tab;/* 12 */
-	uint32_t key;           /* 16 */
-	int count;              /* 20 */
+	uint16_t *fb_row;        /*  0 */
+	const uint32_t *zb_row;  /*  4 */
+	const byte *q_base;      /*  8 */
+	const uint32_t *rbg_tab; /* 12 */
+	uint32_t key;            /* 16 */
+	const byte *ext_ptr;     /* 20 */
+	int py;                  /* 24 */
+	int rows;                /* 28 */
+	int cx;                  /* 32 */
+	int width_m1;            /* 36 */
+	int fb_stride;           /* 40 */
+	int zb_stride;           /* 44 */
 } sw_dl_ctx_t;
 
-typedef char sw_dl_ctx_size_check[sizeof(sw_dl_ctx_t) == 24 ? 1 : -1];
+typedef char sw_dl_ctx_size_check[sizeof(sw_dl_ctx_t) == 48 ? 1 : -1];
 sw_dl_ctx_t sw_dl_ctx;
-extern void sw_dl_row_pmmx(void);
+extern void sw_dl_disc_pmmx(void);
 
 __asm__(
 	".intel_syntax noprefix\n"
 	".p2align 4\n"
-	".globl _sw_dl_row_pmmx\n"
-	"_sw_dl_row_pmmx:\n"
+	".globl _sw_dl_disc_pmmx\n"
+	"_sw_dl_disc_pmmx:\n"
 	"push ebp\n"
 	"push ebx\n"
 	"push esi\n"
 	"push edi\n"
+	"sub esp, 4\n"
+	"mov ebp, DWORD PTR [_sw_dl_ctx+16]\n"   /* key (constant across entire disc!) */
+	"sw_dld_row:\n"
+	"mov eax, DWORD PTR [_sw_dl_ctx+20]\n"   /* ext_ptr */
+	"movzx edx, BYTE PTR [eax]\n"            /* xmax */
+	"inc eax\n"
+	"mov DWORD PTR [_sw_dl_ctx+20], eax\n"
+	"mov ecx, DWORD PTR [_sw_dl_ctx+32]\n"   /* cx */
+	"mov eax, edx\n"
+	"neg eax\n"                              /* -xmax */
+	"mov ebx, ecx\n"
+	"neg ebx\n"                              /* -cx */
+	"cmp eax, ebx\n"
+	"jge sw_dld_px0_ok\n"
+	"mov eax, ebx\n"                         /* px0 = max(-xmax, -cx) */
+	"sw_dld_px0_ok:\n"
+	"mov ebx, DWORD PTR [_sw_dl_ctx+36]\n"   /* width_m1 */
+	"sub ebx, ecx\n"                         /* width_m1 - cx */
+	"cmp edx, ebx\n"
+	"jle sw_dld_px1_ok\n"
+	"mov edx, ebx\n"                         /* px1 = min(xmax, width_m1 - cx) */
+	"sw_dld_px1_ok:\n"
+	"sub edx, eax\n"                         /* px1 - px0 */
+	"jl sw_dld_next_row\n"
+	"inc edx\n"                              /* count = px1 - px0 + 1 */
+	"mov DWORD PTR [esp+0], edx\n"
+	"lea edx, [ecx+eax]\n"                   /* x0 = cx + px0 */
 	"mov edi, DWORD PTR [_sw_dl_ctx+0]\n"
+	"lea edi, [edi+edx*2]\n"                 /* dst = fb_row + x0 */
 	"mov esi, DWORD PTR [_sw_dl_ctx+4]\n"
-	"mov ebx, DWORD PTR [_sw_dl_ctx+8]\n"
-	"mov ebp, DWORD PTR [_sw_dl_ctx+16]\n"
+	"lea esi, [esi+edx*4]\n"                 /* zbr = zb_row + x0 */
+	"mov ebx, DWORD PTR [_sw_dl_ctx+24]\n"   /* py */
+	"test ebx, ebx\n"
+	"jns sw_dld_abs_ok\n"
+	"neg ebx\n"                              /* abs_py */
+	"sw_dld_abs_ok:\n"
+	"mov edx, ebx\n"
+	"shl ebx, 7\n"
+	"add ebx, edx\n"                         /* abs_py * 129 */
+	"add ebx, 64\n"
+	"add ebx, eax\n"                         /* + 64 + px0 */
+	"add ebx, DWORD PTR [_sw_dl_ctx+8]\n"    /* q_ptr */
 	"cmp DWORD PTR [esi], ebp\n"
 	"ja sw_dl_rej_enter\n"
 	"sw_dl_px1:\n"
@@ -13233,10 +13274,7 @@ __asm__(
 	"test ecx, ecx\n"
 	"jz sw_dl_step1\n"
 	"movzx eax, WORD PTR [edi]\n"
-	"mov edx, eax\n"
-	"shl edx, 16\n"
-	"or eax, edx\n"
-	"and eax, 0x07e0f81f\n"
+	"mov eax, DWORD PTR [_sw_rgb565_unpack+eax*4]\n"
 	"add eax, ecx\n"
 	"mov edx, eax\n"
 	"and edx, 0x08010020\n"
@@ -13257,12 +13295,12 @@ __asm__(
 	"inc ebx\n"
 	"add edi, 2\n"
 	"add esi, 4\n"
-	"dec DWORD PTR [_sw_dl_ctx+20]\n"
-	"jz sw_dl_done\n"
+	"dec DWORD PTR [esp+0]\n"
+	"jz sw_dld_next_row\n"
 	"cmp DWORD PTR [esi], ebp\n"
 	"jbe sw_dl_px1\n"
 	"sw_dl_rej_enter:\n"
-	"mov ecx, DWORD PTR [_sw_dl_ctx+20]\n"
+	"mov ecx, DWORD PTR [esp+0]\n"
 	"sw_dl_rej4:\n"
 	"cmp ecx, 4\n"
 	"jl sw_dl_rej1\n"
@@ -13279,20 +13317,20 @@ __asm__(
 	"add esi, 16\n"
 	"sub ecx, 4\n"
 	"jnz sw_dl_rej4\n"
-	"jmp sw_dl_done\n"
+	"jmp sw_dld_next_row\n"
 	"sw_dl_rej_to_px1_3:\n"
 	"add ebx, 3\n"
 	"add edi, 6\n"
 	"add esi, 12\n"
 	"sub ecx, 3\n"
-	"mov DWORD PTR [_sw_dl_ctx+20], ecx\n"
+	"mov DWORD PTR [esp+0], ecx\n"
 	"jmp sw_dl_px1\n"
 	"sw_dl_rej_to_px1_2:\n"
 	"add ebx, 2\n"
 	"add edi, 4\n"
 	"add esi, 8\n"
 	"sub ecx, 2\n"
-	"mov DWORD PTR [_sw_dl_ctx+20], ecx\n"
+	"mov DWORD PTR [esp+0], ecx\n"
 	"jmp sw_dl_px1\n"
 	"sw_dl_rej_to_px1_1:\n"
 	"inc ebx\n"
@@ -13300,7 +13338,7 @@ __asm__(
 	"add esi, 4\n"
 	"dec ecx\n"
 	"sw_dl_rej_to_px1:\n"
-	"mov DWORD PTR [_sw_dl_ctx+20], ecx\n"
+	"mov DWORD PTR [esp+0], ecx\n"
 	"jmp sw_dl_px1\n"
 	"sw_dl_rej1:\n"
 	"cmp DWORD PTR [esi], ebp\n"
@@ -13310,7 +13348,15 @@ __asm__(
 	"add esi, 4\n"
 	"dec ecx\n"
 	"jnz sw_dl_rej1\n"
-	"sw_dl_done:\n"
+	"sw_dld_next_row:\n"
+	"mov eax, DWORD PTR [_sw_dl_ctx+40]\n"
+	"add DWORD PTR [_sw_dl_ctx+0], eax\n"
+	"mov eax, DWORD PTR [_sw_dl_ctx+44]\n"
+	"add DWORD PTR [_sw_dl_ctx+4], eax\n"
+	"inc DWORD PTR [_sw_dl_ctx+24]\n"
+	"dec DWORD PTR [_sw_dl_ctx+28]\n"
+	"jnz sw_dld_row\n"
+	"add esp, 4\n"
 	"pop edi\n"
 	"pop esi\n"
 	"pop ebx\n"
@@ -13424,25 +13470,26 @@ void SW_RasterLights(const refdef_t *fd)
 		if (!sw_dl_built[r_eff])
 			sw_dl_build(r_eff);
 		const uint32_t key = (depth > 1e30f) ? 0xFFFFFFFFu : sw_depth_key(depth);
-		sw_dl_ctx.rbg_tab = color_row->rbg;
-		sw_dl_ctx.key = key;
 		const int py0 = max(-r_eff, -y);
 		const int py1 = min(r_eff, sw_height - 1 - y);
-		for (int py = py0; py <= py1; ++py)
+		if (py0 <= py1)
 		{
-			const int dy = y + py;
-			const int xmax = sw_dl_extent[r_eff][SW_DL_RADIUS_MAX + py];
-			const int px0 = max(-(int)xmax, -x);
-			const int px1 = min((int)xmax, sw_width - 1 - x);
-			if (px0 > px1)
-				continue;
-			const int abs_py = py < 0 ? -py : py;
-			const size_t row_off = (size_t)dy * (size_t)sw_width + (size_t)(x + px0);
-			sw_dl_ctx.dst = sw_color + row_off;
-			sw_dl_ctx.zbr = sw_depth + row_off;
-			sw_dl_ctx.q_ptr = &sw_dl_row_q[radius][abs_py][SW_DL_RADIUS_MAX + px0];
-			sw_dl_ctx.count = px1 - px0 + 1;
-			sw_dl_row_pmmx();
+			if (!sw_flexlut_ready)
+				sw_flex_lut_init();
+			const size_t y0_off = (size_t)(y + py0) * (size_t)sw_width;
+			sw_dl_ctx.fb_row = sw_color + y0_off;
+			sw_dl_ctx.zb_row = sw_depth + y0_off;
+			sw_dl_ctx.q_base = &sw_dl_row_q[radius][0][0];
+			sw_dl_ctx.rbg_tab = color_row->rbg;
+			sw_dl_ctx.key = key;
+			sw_dl_ctx.ext_ptr = &sw_dl_extent[r_eff][SW_DL_RADIUS_MAX + py0];
+			sw_dl_ctx.py = py0;
+			sw_dl_ctx.rows = py1 - py0 + 1;
+			sw_dl_ctx.cx = x;
+			sw_dl_ctx.width_m1 = sw_width - 1;
+			sw_dl_ctx.fb_stride = sw_width * 2;
+			sw_dl_ctx.zb_stride = sw_width * 4;
+			sw_dl_disc_pmmx();
 		}
 		++sw_stats.dynamic_lights;
 	}
