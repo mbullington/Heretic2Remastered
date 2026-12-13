@@ -28,59 +28,7 @@ Best measured value per metric held outside the current best (direction assumed 
 
 ## Latest scout report
 
-Scout run: 25 Exa queries, 161.4 seconds.
-
-# Scout report: 20 research bets for `frame_suite_us` 10x (DOS combat renderer)
-
-Context absorbed: Heretic II (Raven, 1998) 16-bit software renderer on Quake II lineage, P55C ISA, measured inside DOSBox. Suite 280 ms → target 28 ms. World ~176 ms (62%), entities ~75 ms (26%), lights 6.5 ms, present 0.3 ms. Own learning: deleting all world work still leaves 109 ms — **10x requires compounding mechanisms across pools**, mostly by cutting per-visible-pixel instruction count, since covermask showed occlusion ceilings are low (submitted pixels mostly pass depth).
-
----
-
-## A. Direct / conventional mechanisms (5)
-
-### 1. Quake-style prelit surface cache with dirty-region dynamics
-- **Niche/mechanism:** World per-pixel shading. At first-touch of a (face, mipmap level, lightstyle state) key, build the fully-lit texture block once; afterwards the world inner loop is a pure perspective-correct texture copy with zero lighting math. Dynamic lights mark affected faces dirty and rebuild incrementally (optionally as an additive MMX stamp pass, reusing Segment-32's packed-channel saturation work).
-- **Strange connection:** This is the exact mechanism Abrash/Carmack built for this exact bottleneck at this exact resolution; Quake fit it in 600 KB at 320×200.
-- **10x path:** If lighting/gradient math is a large fraction of world's 176 ms, removing it is 2–4× on the biggest pool; compounds with MMX (bet 2) and constant-z (bet 4).
-- **Evidence:** Sourced — Abrash, *Quake's Lighting Model/Surface Caching* (phatcode.net/res/224/files/html/ch68/68-03.html, bluesnews.com/abrash/chap68.shtml); Quake 2 surface cache subsystem (fabiensanglard.net/quake2/quake2_software_renderer.php). Inferred: applicability to this RGB565 pipeline.
-- **Vocabulary:** surface cache, lightmap, mipmap level selection, dirty rectangle, texel:pixel ratio.
-- **Cheapest falsifier:** Instrument the world loop: count instructions of lighting/gradient math vs texel fetch/store per pixel, and count distinct (face, light-state) keys per map with cache size estimate. If lighting math <15% of world instructions or key churn >50%/frame, reject.
-
-### 2. MMX packed-pixel world/entity kernels (4 pixels per instruction group)
-- **Niche/mechanism:** Replace scalar RGB565 inner loops with MMX `punpck/psllw/pmullw/pack` sequences processing 2–4 pixels or 3 channels per instruction; P55C permits MMX and the project already used packed-channel ideas for lights.
-- **Strange connection:** Raven's own postmortem says "MMX implementation helped a lot" when they moved the id software renderer to 16-bit; Intel's MMX texture-mapping app note measured ~5× over optimized scalar C.
-- **10x path:** Up to ~4× fewer inner-loop instructions on world *and* flex fill; multiplies with everything else.
-- **Evidence:** Sourced — Heretic II postmortem (gamedeveloper.com/programming/postmortem-raven-software-s-i-heretic-ii-i-), Intel app note (intel-vintage-developer.eu5.org/DRG/MMX/APPNOTES/BITEXMMX.HTM). Inferred for DOSBox cost model (see bet 3 caveat).
-- **Vocabulary:** packed word, unpack/pack, partial-register stall, U/V pipe pairing, `movq`.
-- **Cheapest falsifier:** Hand-write one MMX world-span kernel for the dominant material case and A/B it in the frozen suite; also confirm the harness's DOSBox core executes MMX at ~1 cycle/instruction (single micro-benchmark loop).
-
-### 3. Re-optimize for the *emulator's* ruler: emulated instruction count, not Pentium cycles
-- **Niche/mechanism:** DOSBox executes ~one instruction per emulated cycle regardless of latency — XOR, MUL, DIV, and likely FPU/MMX all cost the same. Every classic Pentium-era trick that *adds* instructions to save *cycles* (pairing padding, unrolling with setup, table lookups replacing one DIV) is pessimized here; every sequence collapsible into fewer instructions wins, even using "slow" ops.
-- **Strange connection:** The optimization target is a 2002 emulator's cost model, not 1997 silicon. This inverts the inherited id/Raven optimization folklore baked into the codebase.
-- **10x path:** Not 10x alone, but it re-ranks every other bet; possibly free 10–30% from deleting cycle-era scaffolding.
-- **Evidence:** Sourced — dosbox-staging issue #2751 ("every single CPU instruction takes one abstract DOSBox cycle"; github.com/dosbox-staging/dosbox-staging/issues/2751), DOSBox-X CPU wiki (dosbox-x.com/wiki/Guide:CPU-settings-in-DOSBox‐X), VOGONS thread. Inferred: that the suite timing runs under this model (verify core mode: interpreter vs dynamic recompiler change per-instruction costs).
-- **Vocabulary:** abstract DOSBox cycle, dynamic core, cycle-accuracy, instruction mix.
-- **Cheapest falsifier:** Micro-benchmark in the harness: time loops of XOR vs DIV vs FADD vs MMX ops at fixed cycles; if costs differ materially (dynamic core block effects), recalibrate all bets.
-
-### 4. Constant-z orientation specialization + scanline subdivision (audit the interpolants)
-- **Niche/mechanism:** For vertical wall faces, z is constant along screen *columns*; for flats, along *rows* — so texture stepping is a single add with no perspective correction (Doom's R_DrawColumn trick generalized to a Quake-lineage engine). For everything else, perspective-correct control points every 8/16 pixels with affine interior (scanline subdivision). Exact fallbacks for sloped/odd faces.
-- **Strange connection:** Doom got full perspective correctness with *one divide per column/row, never per pixel* purely by exploiting which interpolants are screen-linear (u/z, v/z, 1/z).
-- **10x path:** If the current world loop does per-pixel correction (table walks or divides), this is 1.5–3× on world; cheap to detect.
-- **Evidence:** Sourced — id DOOM r_draw.c comments (github.com/id-Software/DOOM), 1/z linearity exposition (code198x.com/vault/techniques/texture-mapping/, gamedev-canon.alekseiprikhodko.com/m03-doom-bsp.html), PCGPE scanline subdivision (oocities.org/pcgpe/tmap.html). Speculative: that the renderer currently pays per-pixel correction.
-- **Vocabulary:** constant-z column, u/z v/z 1/z interpolation, scanline subdivision, correction interval.
-- **Cheapest falsifier:** Disassemble/instrument the world span kernel: count per-pixel perspective-related instructions; instrument fraction of world faces that are vertical planes / horizontal flats per map.
-
-### 5. Active-edge-table (AET) shared-edge scan conversion for flex entities
-- **Niche/mechanism:** Entity flex is setup-dominated (18.99 ms for ~5.765 attempted pixels/frame — from the brief). Replace per-triangle setup with a per-entity pass: project vertices once, walk all edges once via an X-sorted active edge table with Bresenham-style incremental x-stepping, emit spans with parity fill; shared edges are computed once instead of twice (once per adjacent triangle).
-- **Strange connection:** 1970s polygon-fill machinery (AET, edge flags) predates triangles-as-units; it amortizes exactly the thing that dominates here — edge/setup, not fill.
-- **Evidence:** Sourced — Abrash ch40 AET/odd-even fill (phatcode.net/res/224/files/html/ch40/40-01.html), Berkeley CS184 scan conversion (people.eecs.berkeley.edu/~sequin/CS184/TEXT/ScanConversion.html), edge-flag fill (mlab.taik.fi/~kkallio/antialiasing/EdgeFlagAA.pdf). Inferred: reuse ratios from Segment 29 (34.8% command occurrence reuse) predict edge-sharing gains.
-- **Vocabulary:** active edge table, edge flag, parity fill, span emission, coherence.
-- **Cheapest falsifier:** Offline: from the Segment-29 census data, count distinct edges vs triangle-edge instances per entity frame; if shared-edge setup savings <20% of flex setup instructions, reject.
-
-## B. Historical / cross-discipline analogues (5)
-
-### 6. Watkins/s-buffer sorted-span world rendering (shade each pixel exactly once)
-- **Niche/mechanism:** Two-phase: convert world faces to spans, sort/clip spans per scanline so only visible portions survive (zero overdraw, each edge sorted against few spans), then fill. Output remains exact; depth-tie behavior preserve…
+Scout ran after experiment 2 (initial_scout, 25 Exa queries). Its full report is the last `"type":"supervision"` line in autoresearch.jsonl. Read it only if its critique is unfinished; credible bets belong in Remaining ideas.
 
 ## Remaining ideas
 
